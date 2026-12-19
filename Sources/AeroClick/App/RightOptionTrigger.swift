@@ -24,6 +24,9 @@ public enum RightOptionTriggerEvent: Sendable, Equatable {
 
 /// Pure output of feeding one event into `RightOptionStateMachine`.
 public struct RightOptionTransition: Sendable, Equatable {
+    static let swallowed = RightOptionTransition(
+        shouldSwallow: true, scheduleHoldTimerToken: nil, cancelHoldTimer: false, emittedEvent: nil
+    )
     public let shouldSwallow: Bool
     public let scheduleHoldTimerToken: UInt64?
     public let cancelHoldTimer: Bool
@@ -80,6 +83,7 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     public private(set) var isHoldDirty = false
     public private(set) var isHoldConfirmedListening = false
     public private(set) var activeHoldToken: UInt64 = 0
+    private var heldConfirmations: Set<UInt16> = []
 
     public init(triggerKeyCode: UInt16 = RightOptionStateMachine.rightOptionKeyCode) {
         self.triggerKeyCode = triggerKeyCode
@@ -182,6 +186,10 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     }
 
     public mutating func handleKeyDown(keyCode: UInt16, rawFlags: UInt64) -> RightOptionTransition {
+        handleKeyDown(keyCode: keyCode, rawFlags: rawFlags, isRepeat: false)
+    }
+
+    mutating func handleKeyDown(keyCode: UInt16, rawFlags: UInt64, isRepeat: Bool) -> RightOptionTransition {
         // Active-state Escape interception takes priority and swallows Escape.
         if keyCode == Self.escapeKeyCode {
             let isActive = (activity != .idle) || isHoldConfirmedListening
@@ -212,7 +220,12 @@ public struct RightOptionStateMachine: Sendable, Equatable {
                 | CGEventFlags.maskControl.rawValue
                 | CGEventFlags.maskShift.rawValue
             let hasModifiers = (rawFlags & modifierMask) != 0
+            if !hasModifiers && heldConfirmations.contains(keyCode) {
+                return .swallowed
+            }
             if activity == .confirming && !hasModifiers && !isHoldingTrigger {
+                guard !isRepeat else { return .swallowed }
+                heldConfirmations.insert(keyCode)
                 return RightOptionTransition(
                     shouldSwallow: true,
                     scheduleHoldTimerToken: nil,
@@ -228,6 +241,10 @@ public struct RightOptionStateMachine: Sendable, Equatable {
         }
 
         return .passthrough
+    }
+
+    mutating func handleKeyUp(keyCode: UInt16) -> RightOptionTransition {
+        heldConfirmations.remove(keyCode) == nil ? .passthrough : .swallowed
     }
 
     public mutating func handleMouseDown() -> RightOptionTransition {
@@ -405,6 +422,7 @@ public final class RightOptionEventTapController: @unchecked Sendable {
         let mask: CGEventMask =
             (1 << CGEventType.flagsChanged.rawValue)
             | (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
             | (1 << CGEventType.leftMouseDown.rawValue)
             | (1 << CGEventType.rightMouseDown.rawValue)
             | (1 << CGEventType.otherMouseDown.rawValue)
@@ -469,8 +487,13 @@ public final class RightOptionEventTapController: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
+        if (type == .keyDown || type == .keyUp) &&
+            event.getIntegerValueField(.eventSourceUserData) == CGEventInputDriver.eventMarker {
+            return Unmanaged.passUnretained(event)
+        }
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let rawFlags = event.flags.rawValue
+        let isRepeat = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
         let (transition, timerToCancel): (RightOptionTransition, DispatchWorkItem?) = lock.withLockUnchecked { state in
             let next: RightOptionTransition
@@ -478,7 +501,9 @@ public final class RightOptionEventTapController: @unchecked Sendable {
             case .flagsChanged:
                 next = state.stateMachine.handleFlagsChanged(keyCode: keyCode, rawFlags: rawFlags)
             case .keyDown:
-                next = state.stateMachine.handleKeyDown(keyCode: keyCode, rawFlags: rawFlags)
+                next = state.stateMachine.handleKeyDown(keyCode: keyCode, rawFlags: rawFlags, isRepeat: isRepeat)
+            case .keyUp:
+                next = state.stateMachine.handleKeyUp(keyCode: keyCode)
             case .leftMouseDown, .rightMouseDown, .otherMouseDown:
                 next = state.stateMachine.handleMouseDown()
             default:

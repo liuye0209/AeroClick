@@ -63,11 +63,13 @@ private actor PipelineMockSTT: STTProvider {
 }
 
 private actor PipelineMockLLM: PureActionLLMProvider {
+    nonisolated let isSlowBrain: Bool
     var callCount = 0
     var receivedVisionFlags: [Bool] = []
     var responses: [[AssistantAction]]
 
-    init(responses: [[AssistantAction]]) {
+    init(responses: [[AssistantAction]], slow: Bool = false) {
+        self.isSlowBrain = slow
         self.responses = responses
     }
 
@@ -116,13 +118,41 @@ private final class PipelineMockLauncher: WorkspaceAppLaunching, @unchecked Send
 private final class PipelineMockInputDriver: SystemInputDriver, @unchecked Sendable {
     var clickedPoints: [CGPoint] = []
     var typedTexts: [String] = []
+    var keys: [String] = []
+    var scrollCount = 0
+    let pause: ExecutionPause?
+
+    init(pause: ExecutionPause? = nil) { self.pause = pause }
 
     func click(at axPoint: CGPoint, button: MouseButton) throws { clickedPoints.append(axPoint) }
     func doubleClick(at axPoint: CGPoint) throws {}
     func typeText(_ text: String) throws { typedTexts.append(text) }
-    func hotkey(key: String, modifiers: [KeyModifier]) throws {}
-    func scroll(at axPoint: CGPoint?, deltaX: Int32, deltaY: Int32) throws {}
-    func sleep(milliseconds: Int) async {}
+    func hotkey(key: String, modifiers: [KeyModifier]) throws { keys.append(key) }
+    func scroll(at axPoint: CGPoint?, deltaX: Int32, deltaY: Int32) throws { scrollCount += 1 }
+    func sleep(milliseconds: Int) async { await pause?.suspend() }
+}
+
+// Deliberately completes even if its caller was cancelled, like an in-flight OCR request.
+private actor ExecutionPause {
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func suspend() async {
+        guard !released else { return }
+        await withCheckedContinuation { waiter = $0 }
+    }
+
+    func waitForSuspension() async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while waiter == nil && ContinuousClock.now < deadline { await Task.yield() }
+        try #require(waiter != nil)
+    }
+
+    func resume() {
+        released = true
+        waiter?.resume()
+        waiter = nil
+    }
 }
 
 private actor CounterBox {
@@ -139,7 +169,7 @@ struct SilentCommandPipelineTests {
         safeTopInset: 37
     )
 
-    private func makeSamplePerception() -> CompiledPerception {
+    private func makeSamplePerception(error: AeroErrorCode? = nil, title: String = "微信") -> CompiledPerception {
         let sendBtn = SoMElement(
             id: 1,
             kind: .btn,
@@ -153,7 +183,7 @@ struct SilentCommandPipelineTests {
         return CompiledPerception(
             appName: "WeChat",
             bundleIdentifier: "com.tencent.xinWeChat",
-            windowTitle: "微信",
+            windowTitle: title,
             windowAXFrame: CGRect(x: 0, y: 0, width: 1000, height: 700),
             elementMap: SoMElementMap(elements: [sendBtn]),
             manifest: "[1] btn \"发送\"",
@@ -162,7 +192,8 @@ struct SilentCommandPipelineTests {
             ocrLineCount: 0,
             fusedElementCount: 1,
             ocrElapsedMilliseconds: 8,
-            axTimedOutOrUnavailable: false
+            axTimedOutOrUnavailable: false,
+            perceptionError: error
         )
     }
 
@@ -411,6 +442,331 @@ struct SilentCommandPipelineTests {
         #expect(pipeline.handleEscapeKey() == false)
     }
 
+    @MainActor
+    private func executionPipeline(
+        _ plans: [[AssistantAction]], driver: PipelineMockInputDriver,
+        slow: Bool = false, scanner: (any LocalOCRScanner)? = nil, hash: (any ScreenHashProbe)? = nil,
+        perception: (@Sendable (DisplayBounds) async -> CompiledPerception)? = nil
+    ) -> SilentCommandPipeline {
+        SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: "整理当前内容"),
+            aiProvider: PipelineMockLLM(responses: plans, slow: slow),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver,
+                                           appLauncher: PipelineMockLauncher(), hashProbe: hash, ocrScanner: scanner),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            perceptionProvider: perception ?? { _ in self.makeSamplePerception() },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true }
+        )
+    }
+
+    @Test("已取消的旧 OCR 不得覆盖下一轮待确认元素")
+    @MainActor
+    func p0StaleOCR() async throws {
+        struct DelayedScan: LocalOCRScanner {
+            let pause: ExecutionPause
+            func scanActiveWindowOCR() async throws -> LocalOCRScanSnapshot {
+                await pause.suspend()
+                let old = SoMElement(id: 1, kind: .btn, label: "旧界面", source: .ocr,
+                                     axFrame: CGRect(x: 30, y: 30, width: 20, height: 20),
+                                     axCenter: CGPoint(x: 40, y: 40),
+                                     normalizedFrame: NormalizedRect(x: 20, y: 20, width: 20, height: 20),
+                                     normalizedCenter: NormalizedPoint(x: 30, y: 30))
+                return LocalOCRScanSnapshot(elementMap: SoMElementMap(elements: [old]),
+                                            frameHash: nil, ocrElapsedMilliseconds: 1)
+            }
+        }
+        let pause = ExecutionPause()
+        let driver = PipelineMockInputDriver()
+        let pipeline = executionPipeline([
+            [.scrollUntilText(query: "目标", maxSteps: 1)], [.clickElement(id: 1, highRisk: true)]
+        ], driver: driver, scanner: DelayedScan(pause: pause))
+        pipeline.beginListening()
+        let old = try #require(pipeline.endListeningAndExecute())
+        try await pause.waitForSuspension()
+        pipeline.beginListening()
+        await pipeline.endListeningAndExecute()?.value
+        #expect(pipeline.currentTriggerActivity == .confirming)
+        await pause.resume()
+        await old.value
+        await pipeline.handleReturnKey()?.value
+        #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
+    }
+
+    @Test("同一应用换窗后不得确认原窗口的点击")
+    @MainActor
+    func p0ChangedWindow() async {
+        let calls = CounterBox()
+        let driver = PipelineMockInputDriver()
+        let pipeline = executionPipeline([[.clickElement(id: 1, highRisk: true)]], driver: driver) { _ in
+            await calls.increment()
+            return self.makeSamplePerception(title: await calls.count == 1 ? "文档一" : "文档二")
+        }
+        _ = await pipeline.executeTranscript("整理当前内容")
+        #expect(pipeline.currentTriggerActivity == .confirming)
+        await pipeline.handleReturnKey()?.value
+        #expect(driver.clickedPoints.isEmpty)
+        #expect(pipeline.currentTriggerActivity == .idle)
+    }
+
+    @Test("执行中安全模式应阻断后续输入并保留原因", arguments: [false, true])
+    @MainActor
+    func p0SafetyDuringWait(slow: Bool) async throws {
+        let pause = ExecutionPause()
+        let driver = PipelineMockInputDriver(pause: pause)
+        let pipeline = executionPipeline([[.wait(milliseconds: 100), .typeText("late")]], driver: driver, slow: slow)
+        pipeline.beginListening()
+        let turn = try #require(pipeline.endListeningAndExecute())
+        try await pause.waitForSuspension()
+        pipeline.enterSafeMode(reason: .perceptionFailed)
+        await pause.resume()
+        await turn.value
+        let deadline = ContinuousClock.now + .seconds(2)
+        while pipeline.currentTriggerActivity == .busy && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(pipeline.currentTriggerActivity == .idle)
+        #expect(driver.typedTexts.isEmpty)
+        #expect(pipeline.stateMachine.safeModeReason == .perceptionFailed)
+    }
+
+    @Test("快捷键等待期间切换仅引导模式，禁止后续输入和回写旧模式")
+    @MainActor
+    func p0GuideDuringShortcut() async throws {
+        let pause = ExecutionPause()
+        let driver = PipelineMockInputDriver(pause: pause)
+        let pipeline = executionPipeline([[.shortcut(.find, query: "late", submit: true)]], driver: driver)
+        let turn = Task { await pipeline.executeTranscript("整理当前内容") }
+        try await pause.waitForSuspension()
+        pipeline.setSafetyMode(.guideOnly)
+        await pause.resume()
+        _ = await turn.value
+        #expect(driver.typedTexts.isEmpty)
+        #expect(driver.keys == ["f"])
+        #expect(pipeline.stateMachine.safetyMode == .guideOnly)
+    }
+
+    @Test("快捷键等待期间按 Esc 后禁止输入和提交")
+    @MainActor
+    func p0EscapeShortcut() async throws {
+        let pause = ExecutionPause()
+        let driver = PipelineMockInputDriver(pause: pause)
+        let pipeline = executionPipeline([[.shortcut(.find, query: "afterEsc", submit: true)]], driver: driver)
+        pipeline.beginListening()
+        let turn = try #require(pipeline.endListeningAndExecute())
+        try await pause.waitForSuspension()
+        #expect(pipeline.handleEscapeKey())
+        await pause.resume()
+        await turn.value
+        #expect(driver.typedTexts.isEmpty)
+        #expect(driver.keys == ["f"])
+        #expect(pipeline.currentTriggerActivity == .idle)
+    }
+
+    @Test("解除安全模式不能恢复先前被中止的输入")
+    @MainActor
+    func p0SafetyRevocation() async throws {
+        let pause = ExecutionPause()
+        let driver = PipelineMockInputDriver(pause: pause)
+        let pipeline = executionPipeline([[.shortcut(.find, query: "late", submit: true)]], driver: driver)
+        let turn = Task { await pipeline.executeTranscript("整理当前内容") }
+        try await pause.waitForSuspension()
+        pipeline.enterSafeMode(reason: .perceptionFailed)
+        pipeline.clearSafeMode()
+        await pause.resume()
+        let result = await turn.value
+        #expect(result == .cancelled)
+        #expect(driver.typedTexts.isEmpty)
+        #expect(driver.keys == ["f"])
+    }
+
+    @Test("截图哈希等待期间按 Esc 不再滚动")
+    @MainActor
+    func p0EscapeScroll() async throws {
+        struct DelayedHash: ScreenHashProbe {
+            let pause: ExecutionPause
+            func captureCurrentFrameHash() async throws -> UInt64? {
+                await pause.suspend()
+                return 1
+            }
+        }
+        let pause = ExecutionPause()
+        let driver = PipelineMockInputDriver()
+        let pipeline = executionPipeline([[.scrollStep()]], driver: driver, hash: DelayedHash(pause: pause))
+        pipeline.beginListening()
+        let turn = try #require(pipeline.endListeningAndExecute())
+        try await pause.waitForSuspension()
+        #expect(pipeline.handleEscapeKey())
+        await pause.resume()
+        await turn.value
+        #expect(driver.scrollCount == 0)
+    }
+
+    @Test("回车未释放，重复按下事件只能批准第一步", arguments: [UInt16(36), UInt16(76)])
+    @MainActor
+    func p0HeldReturn(code: UInt16) async {
+        let driver = PipelineMockInputDriver()
+        let risky = AssistantAction.typeText("risk", highRisk: true)
+        let pipeline = executionPipeline([[risky, risky]], driver: driver)
+        _ = await pipeline.executeTranscript("执行多步操作")
+        var trigger = RightOptionStateMachine()
+        for _ in 0..<2 {
+            trigger.setActivity(pipeline.currentTriggerActivity)
+            let event = trigger.handleKeyDown(keyCode: code, rawFlags: 0)
+            #expect(event.shouldSwallow)
+            if event.emittedEvent == .returnPressed { await pipeline.handleReturnKey()?.value }
+        }
+        #expect(driver.typedTexts == ["risk"])
+        #expect(pipeline.currentTriggerActivity == .confirming)
+        #expect(trigger.handleKeyUp(keyCode: code).shouldSwallow)
+        let repeated = trigger.handleKeyDown(keyCode: code, rawFlags: 0, isRepeat: true)
+        #expect(repeated.shouldSwallow)
+        #expect(repeated.emittedEvent == nil)
+        let next = trigger.handleKeyDown(keyCode: code, rawFlags: 0)
+        #expect(next.emittedEvent == .returnPressed)
+        if next.emittedEvent == .returnPressed { await pipeline.handleReturnKey()?.value }
+        #expect(driver.typedTexts == ["risk", "risk"])
+        #expect(pipeline.currentTriggerActivity == .idle)
+        #expect(trigger.handleKeyUp(keyCode: code).shouldSwallow)
+        #expect(!trigger.handleKeyUp(keyCode: code).shouldSwallow)
+    }
+
+    @Test("Return approves only the displayed high-risk action, including identical steps")
+    @MainActor
+    func twoRiskyActionsNeedTwoConfirmations() async throws {
+        let risky = AssistantAction.typeText("risk", highRisk: true)
+        let driver = PipelineMockInputDriver()
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: PipelineMockLLM(responses: [[risky, .typeText("safe"), risky]]),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception() },
+            visionLookProvider: { _, _ in nil }
+        )
+        _ = await pipeline.executeTranscript("执行多步操作")
+        #expect(driver.typedTexts.isEmpty)
+        let first = try #require(pipeline.handleReturnKey())
+        #expect(pipeline.handleReturnKey() == nil)
+        await first.value
+        #expect(driver.typedTexts == ["risk", "safe"])
+        #expect(pipeline.stateMachine.phase == .confirming)
+        let second = try #require(pipeline.handleReturnKey())
+        await second.value
+        #expect(driver.typedTexts == ["risk", "safe", "risk"])
+        #expect(pipeline.stateMachine.phase == .idle)
+    }
+
+    @Test("Thrown OCR with a granted screen permission stops planning even with valid AX controls")
+    @MainActor
+    func ocrFailureStopsInput() async {
+        let planner = PipelineMockLLM(responses: [[.typeText("blocked")]])
+        let driver = PipelineMockInputDriver()
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            perceptionProvider: { _ in
+                let failure = await PerceptionCompiler.attemptOCR(screenPermission: { true }) {
+                    throw ScreenCaptureError.scalingFailed
+                }
+                return self.makeSamplePerception(error: failure.error)
+            },
+            visionLookProvider: { _, _ in nil }
+        )
+        #expect(await pipeline.executeTranscript("整理当前内容") == .failed("PERCEPTION_FAILED"))
+        #expect(pipeline.stateMachine.safeModeReason == .perceptionFailed)
+        #expect(await planner.callCount == 0)
+        #expect(driver.typedTexts.isEmpty)
+    }
+
+    @Test("Recipe mismatch replans on a fresh screen. A thrown verification scan blocks input",
+          arguments: [false, true])
+    @MainActor
+    func recipeRefreshesPerception(failedScan: Bool) async {
+        actor ScreenProbe: STTProvider, LocalOCRScanner, PureActionLLMProvider {
+            let failedScan: Bool
+            var verified = false
+            var captures: [String] = []
+            var planned: [String] = []
+
+            init(failedScan: Bool) { self.failedScan = failedScan }
+
+            func transcribe(wavData: Data) async throws -> STTResult {
+                let deadline = ContinuousClock.now + .seconds(1)
+                while captures.isEmpty, ContinuousClock.now < deadline { await Task.yield() }
+                return STTResult(text: "微信搜张三", provider: .cloudGemini)
+            }
+
+            func capture() -> CompiledPerception {
+                let marker = verified ? "after" : "before"
+                captures.append(marker)
+                return CompiledPerception(
+                    appName: "Mock", bundleIdentifier: nil, windowTitle: nil, windowAXFrame: .zero,
+                    elementMap: .empty, manifest: marker, estimatedTokens: 1, axNodeCount: 0,
+                    ocrLineCount: 0, fusedElementCount: 0, ocrElapsedMilliseconds: 0,
+                    axTimedOutOrUnavailable: false
+                )
+            }
+
+            func scanActiveWindowOCR() async throws -> LocalOCRScanSnapshot {
+                verified = true
+                if failedScan { throw ScreenCaptureError.blackOrTransparentFrame }
+                return LocalOCRScanSnapshot(elementMap: .empty, frameHash: nil, ocrElapsedMilliseconds: 0)
+            }
+
+            func planActions(userCommand: String, perception: CompiledPerception,
+                             optionalVisionJPEG: Data?) async throws -> [AssistantAction] {
+                planned.append(perception.manifest)
+                return []
+            }
+        }
+        let probe = ScreenProbe(failedScan: failedScan)
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: probe, aiProvider: probe,
+            actionExecutor: ActionExecutor(
+                overlay: PipelineMockOverlaySink(), inputDriver: PipelineMockInputDriver(),
+                appLauncher: PipelineMockLauncher(), ocrScanner: probe
+            ),
+            hud: MockSilentHUD(), enableParallelPerception: true, displayProvider: { self.display },
+            perceptionProvider: { _ in await probe.capture() },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true }
+        )
+        pipeline.beginListening()
+        await pipeline.endListeningAndExecute()?.value
+        #expect(await probe.verified)
+        if failedScan {
+            #expect(await probe.planned.isEmpty)
+            #expect(pipeline.stateMachine.safeModeReason == .screenCaptureBlackFrame)
+        } else {
+            #expect(await probe.captures == ["before", "after"])
+            #expect(await probe.planned == ["after"])
+        }
+    }
+
+    @Test("Background plans honor perception failures and inherited safe mode", arguments: [true, false])
+    @MainActor
+    func backgroundSafety(failedScan: Bool) async throws {
+        let planner = PipelineMockLLM(responses: [[.typeText("blocked")]], slow: true)
+        let driver = PipelineMockInputDriver()
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(error: failedScan ? .tccScreenDenied : nil) },
+            visionLookProvider: { _, _ in nil }
+        )
+        if !failedScan { pipeline.enterSafeMode(reason: .screenCaptureBlackFrame) }
+        #expect(await pipeline.executeTranscript("后台整理资料") == .slowBrainDispatched)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while pipeline.currentTriggerActivity == .busy, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        #expect(pipeline.currentTriggerActivity == .idle)
+        #expect(driver.typedTexts.isEmpty)
+        #expect(pipeline.stateMachine.safeModeReason == (failedScan ? .tccScreenDenied : .screenCaptureBlackFrame))
+        if failedScan { #expect(await planner.callCount == 0) }
+    }
+
     @Test("Global Esc emergency brake cancels in-flight task, clears overlay, and displays stopped HUD")
     @MainActor
     func globalEscapeCancelsRunningTask() async {
@@ -468,15 +824,17 @@ struct SilentCommandPipelineTests {
 
     @Test("Slow-brain CLIBridge task runs asynchronously without blocking foreground state and supports Esc cancellation")
     @MainActor
-    func slowBrainDispatchesNonBlockingAndSupportsEscapeCancel() async {
+    func slowBrainDispatchesNonBlockingAndSupportsEscapeCancel() async throws {
         actor SlowBrainMockLLM: PureActionLLMProvider {
             nonisolated var isSlowBrain: Bool { true }
+            var started = false
             var cancelled = false
             func planActions(
                 userCommand: String,
                 perception: CompiledPerception,
                 optionalVisionJPEG: Data?
             ) async throws -> [AssistantAction] {
+                started = true
                 do {
                     try await Task.sleep(nanoseconds: 1_000_000_000)
                 } catch {
@@ -514,12 +872,16 @@ struct SilentCommandPipelineTests {
         #expect(pipeline.stateMachine.phase == .idle)
         #expect(hud.entries.last?.text == "⏳ 后台执行中")
 
-        try? await Task.sleep(nanoseconds: 40_000_000)
+        // Esc before planning starts cancels perception and cannot exercise the planner's catch.
+        let startDeadline = ContinuousClock.now + .seconds(2)
+        while await !slowLLM.started, ContinuousClock.now < startDeadline { await Task.yield() }
+        try #require(await slowLLM.started)
         let stopped = pipeline.handleEscapeKey()
         #expect(stopped == true)
         #expect(hud.entries.last?.text == "⏹ 已中止")
 
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        let cancelDeadline = ContinuousClock.now + .seconds(2)
+        while await !slowLLM.cancelled, ContinuousClock.now < cancelDeadline { await Task.yield() }
         #expect(await slowLLM.cancelled == true)
         #expect(driver.typedTexts.isEmpty)
     }
@@ -570,13 +932,15 @@ struct SilentCommandPipelineTests {
         await failingSTT.setError(STTError.networkTimeout)
         pipeline.beginListening()
         await pipeline.endListeningAndExecute()?.value
-        #expect((hud.entries.last?.text ?? "").contains("超时"))
+        let timeoutHUD = hud.entries.last?.text ?? ""
+        #expect(timeoutHUD.contains("超时"))
 
         // Case 3: HTTP 401 surfaces status code
         await failingSTT.setError(STTError.httpError(statusCode: 401, message: "invalid api key"))
         pipeline.beginListening()
         await pipeline.endListeningAndExecute()?.value
-        #expect((hud.entries.last?.text ?? "").contains("401"))
+        let unauthorizedHUD = hud.entries.last?.text ?? ""
+        #expect(unauthorizedHUD.contains("401"))
 
         // Case 4: All-zero silent audio is blocked locally before STT
         let callsBeforeSilence = await failingSTT.callCount
@@ -584,7 +948,68 @@ struct SilentCommandPipelineTests {
         pipeline.beginListening()
         await pipeline.endListeningAndExecute()?.value
         #expect(await failingSTT.callCount == callsBeforeSilence)
-        #expect((hud.entries.last?.text ?? "").contains("MIC_ZERO_SAMPLES"))
+        let silenceHUD = hud.entries.last?.text ?? ""
+        #expect(silenceHUD.contains("MIC_ZERO_SAMPLES"))
+    }
+
+    @Test("Lost audio route cancels capture once and a new press starts cleanly")
+    @MainActor
+    func routeLossResetsCapture() async {
+        let recorder = PipelineMockRecorder()
+        let stt = PipelineMockSTT(transcript: "打开微信")
+        let hud = MockSilentHUD()
+        let pipeline = SilentCommandPipeline(
+            recorder: recorder, sttProvider: stt, aiProvider: PipelineMockLLM(responses: []),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: PipelineMockInputDriver()),
+            hud: hud, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception() },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true }
+        )
+        pipeline.beginListening()
+        pipeline.handleAudioRouteLost()
+        pipeline.handleAudioRouteLost()
+        #expect(recorder.stopCount == 1)
+        #expect(pipeline.currentTriggerActivity == .idle)
+        #expect(hud.entries.last?.text.contains("AUDIO_ROUTE_LOST") == true)
+        #expect(pipeline.endListeningAndExecute() == nil)
+        #expect(await stt.callCount == 0)
+        pipeline.beginListening()
+        #expect(pipeline.currentTriggerActivity == .listening)
+        pipeline.cancelListeningWithoutExecution()
+    }
+
+    @Test("STT and planner show distinct HTTP remedies, without server details")
+    func httpFailureMessages() {
+        for (code, hint) in [(400, "参数"), (401, "Key 无效"), (403, "权限或配额"), (404, "模型不可用")] {
+            let stt = STTError.httpError(statusCode: code, message: "private-detail")
+            let planner = AIProviderError.httpError(statusCode: code, message: "private-detail")
+            let speech = SilentCommandPipeline.describeExecutionFailure(stt)
+            #expect(speech.category == "stt_http_\(code)")
+            for hud in [STTError.hudMessage(for: stt), SilentCommandPipeline.describeExecutionFailure(planner).hudMessage] {
+                #expect(hud.contains(String(code)))
+                #expect(hud.contains(hint))
+                #expect(!hud.contains("private-detail"))
+            }
+        }
+    }
+
+    @Test("Second look-only plan stops without any third model or screenshot request")
+    @MainActor
+    func repeatedLookStops() async {
+        let planner = PipelineMockLLM(responses: [[.look(roi: nil)], [.look(roi: nil)]])
+        let hud = MockSilentHUD()
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: PipelineMockInputDriver()),
+            hud: hud, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception() },
+            visionLookProvider: { _, _ in Data([1]) }
+        )
+        #expect(await pipeline.executeTranscript("看一下画面里的目标") == .noActions)
+        #expect(await planner.receivedVisionFlags == [false, true])
+        #expect(hud.entries.last?.text.contains("补看") == true)
+        #expect(pipeline.stateMachine.phase == .idle)
     }
 
     @Test("describeExecutionFailure classifies all LLM, action, safe-mode, app-launch, and cancellation errors into distinct Chinese HUD messages")

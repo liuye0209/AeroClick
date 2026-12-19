@@ -23,10 +23,12 @@ private final class StreamingMockRecorder: VoiceRecorder, @unchecked Sendable {
     private var pcmHandler: (@Sendable (Data) -> Void)?
     private let chunksToEmit: [Data]
     private let wavData: Data
+    private let tail: Data
 
-    init(chunks: [Data] = [Data(repeating: 0x10, count: 3200)]) {
+    init(chunks: [Data] = [Data(repeating: 0x10, count: 3200)], tail: Data = Data()) {
         self.chunksToEmit = chunks
-        let combined = chunks.reduce(into: Data()) { $0.append($1) }
+        self.tail = tail
+        let combined = chunks.reduce(into: Data()) { $0.append($1) } + tail
         self.wavData = WAVEncoder.encodePCM16Mono(pcmData: combined.isEmpty ? Data(repeating: 0x08, count: 640) : combined)
     }
 
@@ -47,7 +49,9 @@ private final class StreamingMockRecorder: VoiceRecorder, @unchecked Sendable {
     }
 
     func stopRecording() -> Data {
-        wavData
+        let handler = lock.withLock { pcmHandler }
+        if !tail.isEmpty { handler?(tail) }
+        return wavData
     }
 }
 
@@ -93,6 +97,7 @@ private actor ScriptedLiveSTTProvider: LiveSTTProvider {
 }
 
 private actor DelayedBatchSTT: STTProvider {
+    private(set) var receivedWAV: Data?
     private(set) var callCount = 0
     private let transcript: String
     private let delayNs: UInt64
@@ -104,6 +109,7 @@ private actor DelayedBatchSTT: STTProvider {
 
     func transcribe(wavData: Data) async throws -> STTResult {
         callCount += 1
+        receivedWAV = wavData
         if delayNs > 0 {
             try await Task.sleep(nanoseconds: delayNs)
         }
@@ -236,11 +242,13 @@ struct LatencyOptimizationTests {
         #expect(await prewarmCounter.count == 1)
     }
 
-    @Test("Live STT failure seamlessly falls back to batch STT without breaking execution")
+    @Test("Live STT failure seamlessly falls back to batch STT without breaking execution",
+          arguments: [false, true])
     @MainActor
-    func liveSTTFailureFallsBackToBatchSTT() async {
+    func liveSTTFailureFallsBackToBatchSTT(internalCancellation: Bool) async {
         let recorder = StreamingMockRecorder()
-        let failingLive = ScriptedLiveSession(outcome: .failure(STTError.networkTimeout))
+        let error: any Error = internalCancellation ? CancellationError() : STTError.networkTimeout
+        let failingLive = ScriptedLiveSession(outcome: .failure(error))
         let liveProvider = ScriptedLiveSTTProvider(session: failingLive)
         let batchSTT = DelayedBatchSTT(transcript: "打开微信")
         let launcher = LatencyMockLauncher()
@@ -269,6 +277,130 @@ struct LatencyOptimizationTests {
         #expect(await liveProvider.startCount == 1)
         #expect(await batchSTT.callCount == 1)
         #expect(launcher.openedApps == ["微信"])
+    }
+
+    @MainActor
+    private func streamingPipeline(
+        _ recorder: StreamingMockRecorder,
+        batch: any STTProvider,
+        live: (any LiveSTTProvider)? = nil,
+        launcher: LatencyMockLauncher,
+        hud: LatencyMockHUD
+    ) -> SilentCommandPipeline {
+        SilentCommandPipeline(
+            recorder: recorder, sttProvider: batch, liveSTTProvider: live,
+            aiProvider: LatencyMockLLM(actions: []),
+            actionExecutor: ActionExecutor(
+                overlay: LatencyMockOverlay(), inputDriver: LatencyMockInputDriver(), appLauncher: launcher
+            ),
+            hud: hud, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception() },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true }
+        )
+    }
+
+    @Test("Release during handshake sends the exact recorder tail. Loss after partial text retries the entire WAV",
+          arguments: [true, false])
+    @MainActor
+    func releaseBeforeSetup(disconnect: Bool) async throws {
+        let frame = Data(repeating: 0x11, count: 3200)
+        let tail = Data(repeating: 0x22, count: 300)
+        let recorder = StreamingMockRecorder(chunks: [frame], tail: tail)
+        let socket = MockLiveWebSocketTask(receiveSteps: [
+            .message(#"{"setupComplete":{}}"#),
+            .afterEnd(#"{"serverContent":{"interimInputTranscription":{"text":"打开微信"}}}"#),
+            disconnect ? .error(URLError(.networkConnectionLost)) :
+                .message(#"{"serverContent":{"inputTranscription":{"text":"打开 Safari"},"turnComplete":true}}"#),
+        ], blockSend: "setup")
+        let live = GeminiLiveSTTProvider(
+            endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+            connector: MockLiveWebSocketConnector(tasks: [socket])
+        )
+        let batch = DelayedBatchSTT(transcript: "打开 Safari")
+        let launcher = LatencyMockLauncher()
+        let pipeline = streamingPipeline(recorder, batch: batch, live: live, launcher: launcher, hud: LatencyMockHUD())
+        pipeline.beginListening()
+        try await socket.waitForBlockedSend()
+        let turn = try #require(pipeline.endListeningAndExecute())
+        await socket.unblock()
+        await turn.value
+        let sent = await socket.sentStrings
+        try #require(sent.count == 5)
+        #expect(sent[2].contains(frame.base64EncodedString()))
+        #expect(sent[3].contains(tail.base64EncodedString()))
+        #expect(sent[4].contains("activityEnd"))
+        #expect(await batch.callCount == (disconnect ? 1 : 0))
+        if disconnect {
+            let expectedWAV = WAVEncoder.encodePCM16Mono(pcmData: frame + tail)
+            #expect(await batch.receivedWAV == expectedWAV)
+        }
+        #expect(launcher.openedApps == ["Safari"])
+        await socket.checkClosedOnce()
+    }
+
+    @Test("Escape during a suspended send aborts streaming without batch fallback or a late HUD")
+    @MainActor
+    func escapeDuringLive() async throws {
+        let socket = MockLiveWebSocketTask(receiveSteps: [.message(#"{"setupComplete":{}}"#), .hang],
+                                           blockSend: "audio/pcm")
+        let live = GeminiLiveSTTProvider(
+            endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+            connector: MockLiveWebSocketConnector(tasks: [socket])
+        )
+        let batch = DelayedBatchSTT(transcript: "打开微信")
+        let launcher = LatencyMockLauncher()
+        let hud = LatencyMockHUD()
+        let pipeline = streamingPipeline(StreamingMockRecorder(), batch: batch, live: live, launcher: launcher, hud: hud)
+        pipeline.beginListening()
+        let turn = try #require(pipeline.endListeningAndExecute())
+        try await socket.waitForBlockedSend()
+        #expect(pipeline.handleEscapeKey())
+        await turn.value
+        await socket.checkClosedOnce()
+        #expect(await batch.callCount == 0)
+        #expect(launcher.openedApps.isEmpty)
+        #expect(hud.entries.last == "⏹ 已中止")
+        #expect(pipeline.currentTriggerActivity == .idle)
+    }
+
+    @Test("A stale turn finishing after a quick second press cannot clear or cancel the new turn")
+    @MainActor
+    func rapidPressOwnsCleanup() async throws {
+        actor SuspendedBatch: STTProvider {
+            var waits: [CheckedContinuation<Void, Never>] = []
+            var cancelled: [Bool] = []
+            func transcribe(wavData: Data) async throws -> STTResult {
+                await withCheckedContinuation { waits.append($0) }
+                cancelled.append(Task.isCancelled)
+                return STTResult(text: "打开微信", provider: .cloudGemini)
+            }
+            func waitForTurns(_ count: Int) async throws {
+                let deadline = ContinuousClock.now + .seconds(1)
+                while waits.count < count, ContinuousClock.now < deadline { await Task.yield() }
+                try #require(waits.count == count)
+            }
+            func resumeOldest() { waits.removeFirst().resume() }
+        }
+        let batch = SuspendedBatch()
+        let launcher = LatencyMockLauncher()
+        let hud = LatencyMockHUD()
+        let pipeline = streamingPipeline(StreamingMockRecorder(), batch: batch, launcher: launcher, hud: hud)
+        pipeline.beginListening()
+        let first = try #require(pipeline.endListeningAndExecute())
+        try await batch.waitForTurns(1)
+        pipeline.beginListening()
+        let second = try #require(pipeline.endListeningAndExecute())
+        try await batch.waitForTurns(2)
+        await batch.resumeOldest()
+        await first.value
+        #expect(pipeline.currentTriggerActivity == .busy)
+        #expect(hud.entries.last == "⏳ 识别中")
+        #expect(pipeline.handleEscapeKey())
+        await batch.resumeOldest()
+        await second.value
+        #expect(await batch.cancelled == [true, true])
+        #expect(launcher.openedApps.isEmpty)
+        #expect(pipeline.currentTriggerActivity == .idle)
     }
 
     @Test("Parallel perception overlaps STT finalization on LLM path and cancels immediately on fast-path hit")

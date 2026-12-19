@@ -2,11 +2,12 @@ import Foundation
 import Testing
 @testable import AeroClick
 
-private actor MockLiveWebSocketTask: LiveWebSocketTasking {
+actor MockLiveWebSocketTask: LiveWebSocketTasking {
     enum RecvStep: Sendable {
         case message(String, delayNanoseconds: UInt64 = 0)
         case error(any Error, delayNanoseconds: UInt64 = 0)
         case hang
+        case afterEnd(String)
     }
 
     private(set) var resumed = false
@@ -15,8 +16,28 @@ private actor MockLiveWebSocketTask: LiveWebSocketTasking {
     private var receiveQueue: [RecvStep]
     private var waiters: [CheckedContinuation<LiveWebSocketMessage, Error>] = []
 
-    init(receiveSteps: [RecvStep]) {
+    private let end = AsyncStream<Void>.makeStream()
+    private let resumeSend = AsyncStream<Void>.makeStream()
+    private var blockSend: String?
+    private(set) var sendingBlocked = false
+
+    init(receiveSteps: [RecvStep], blockSend: String? = nil) {
         self.receiveQueue = receiveSteps
+        self.blockSend = blockSend
+    }
+
+    func unblock() { resumeSend.continuation.finish() }
+
+    func waitForBlockedSend() async throws {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while !sendingBlocked, ContinuousClock.now < deadline { await Task.yield() }
+        try #require(sendingBlocked)
+    }
+
+    func checkClosedOnce() async {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while cancelCount == 0, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(cancelCount == 1)
     }
 
     nonisolated func resume() {
@@ -30,7 +51,14 @@ private actor MockLiveWebSocketTask: LiveWebSocketTasking {
     func send(_ message: LiveWebSocketMessage) async throws {
         switch message {
         case let .string(text):
+            if let blockSend, text.contains(blockSend) {
+                self.blockSend = nil
+                sendingBlocked = true
+                for await _ in resumeSend.stream {}
+                try Task.checkCancellation()
+            }
             sentStrings.append(text)
+            if text.contains("activityEnd") { end.continuation.finish() }
         case let .data(data):
             sentStrings.append(String(decoding: data, as: UTF8.self))
         }
@@ -52,6 +80,10 @@ private actor MockLiveWebSocketTask: LiveWebSocketTasking {
                 try await Task.sleep(nanoseconds: delay)
             }
             throw err
+        case let .afterEnd(text):
+            for await _ in end.stream {}
+            try Task.checkCancellation()
+            return .string(text)
         case .hang:
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { cont in
@@ -69,6 +101,8 @@ private actor MockLiveWebSocketTask: LiveWebSocketTasking {
 
     private func markCancelled() {
         cancelCount += 1
+        end.continuation.finish()
+        resumeSend.continuation.finish()
         cancelWaiters()
     }
 
@@ -81,10 +115,11 @@ private actor MockLiveWebSocketTask: LiveWebSocketTasking {
     }
 }
 
-private final class MockLiveWebSocketConnector: LiveWebSocketConnecting, @unchecked Sendable {
+final class MockLiveWebSocketConnector: LiveWebSocketConnecting, @unchecked Sendable {
     private let lock = NSLock()
     private var tasks: [MockLiveWebSocketTask]
-    private(set) var capturedRequests: [URLRequest] = []
+    private var requests: [URLRequest] = []
+    var capturedRequests: [URLRequest] { lock.withLock { requests } }
 
     init(tasks: [MockLiveWebSocketTask]) {
         self.tasks = tasks
@@ -93,7 +128,7 @@ private final class MockLiveWebSocketConnector: LiveWebSocketConnecting, @unchec
     func connect(request: URLRequest) -> any LiveWebSocketTasking {
         lock.lock()
         defer { lock.unlock() }
-        capturedRequests.append(request)
+        requests.append(request)
         if tasks.isEmpty {
             return MockLiveWebSocketTask(receiveSteps: [.error(URLError(.cannotConnectToHost))])
         }
@@ -103,6 +138,103 @@ private final class MockLiveWebSocketConnector: LiveWebSocketConnecting, @unchec
 
 @Suite("Phase 2A: GeminiLiveSTTProvider Streaming & Persistent Pool")
 struct GeminiLiveSTTProviderTests {
+    @Test("Neither a disconnect, activity end nor a timeout commits unfinished speech")
+    func incompleteTranscriptFails() async throws {
+        for end in [MockLiveWebSocketTask.RecvStep.error(URLError(.networkConnectionLost)), .hang] {
+            let socket = MockLiveWebSocketTask(receiveSteps: [
+                .message(#"{"setupComplete":{}}"#),
+                .message(#"{"serverContent":{"interimInputTranscription":{"text":"删除"}}}"#),
+                .message(#"{"voiceActivity":{"type":"ACTIVITY_END"}}"#),
+                end,
+            ])
+            let provider = GeminiLiveSTTProvider(
+                endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+                connector: MockLiveWebSocketConnector(tasks: [socket]),
+                finalizationTimeoutNanoseconds: 50_000_000
+            )
+            let session = try await provider.startSession()
+            await #expect(throws: STTError.self) { _ = try await session.finish() }
+        }
+    }
+
+    @Test("Reject whole model refusals but retain commands quoting one")
+    func rejectsRefusals() {
+        for text in ["I'm sorry, but I can't assist", "I cannot assist with that.",
+                     "As an AI", "As an AI language model, I cannot do that.",
+                     "抱歉，我无法协助", "很抱歉，我无法帮助您完成这个请求。", "对不起，我不能提供帮助。"] {
+            #expect(STTTranscriptCleaner.cleanAndValidate(text) == nil)
+            #expect(STTTranscriptCleaner.cleanAndValidate("输入 " + text) == "输入 " + text)
+        }
+    }
+
+    @Test("A suspended final PCM send cannot be overtaken by the remaining tail or activityEnd")
+    func finishDuringSuspendedSend() async throws {
+        let socket = MockLiveWebSocketTask(receiveSteps: [
+            .message(#"{"setupComplete":{}}"#),
+            .afterEnd(#"{"serverContent":{"inputTranscription":{"text":"打开 Safari"},"turnComplete":true}}"#),
+        ], blockSend: "audio/pcm")
+        let provider = GeminiLiveSTTProvider(
+            endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+            connector: MockLiveWebSocketConnector(tasks: [socket])
+        )
+        let session = try await provider.startSession()
+        let frame = Data(repeating: 7, count: 3200)
+        let tail = Data(repeating: 9, count: 226)
+        await session.sendPCMChunk(frame)
+        try await socket.waitForBlockedSend()
+        await session.sendPCMChunk(tail)
+        let finish = Task { try await session.finish() }
+        try await Task.sleep(for: .milliseconds(10))
+        #expect(await socket.sentStrings.count == 2)
+        await socket.unblock()
+        #expect(try await finish.value.text == "打开 Safari")
+        let sent = await socket.sentStrings
+        try #require(sent.count == 5)
+        #expect(sent[2].contains(frame.base64EncodedString()))
+        #expect(sent[3].contains(tail.base64EncodedString()))
+        #expect(sent[4].contains("activityEnd"))
+        await session.cancel()
+        await socket.checkClosedOnce()
+    }
+
+    @Test("The setup deadline covers a stalled socket send or missing setupComplete, before release",
+          arguments: [true, false])
+    func handshakeDeadline(stallSend: Bool) async throws {
+        let socket = MockLiveWebSocketTask(receiveSteps: [.hang], blockSend: stallSend ? "setup" : nil)
+        let session = try await GeminiLiveSTTProvider(
+            endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+            connector: MockLiveWebSocketConnector(tasks: [socket]),
+            setupTimeoutNanoseconds: 60_000_000
+        ).startSession()
+        await socket.checkClosedOnce()
+        await #expect(throws: STTError.networkTimeout) { _ = try await session.finish() }
+        await session.cancel()
+        await socket.checkClosedOnce()
+    }
+
+    @Test("Early termination, server failure and explicit cancel all close exactly once")
+    func terminalSocketCleanup() async throws {
+        for event in [#"{"serverContent":{"turnComplete":true}}"#, #"{"error":{"message":"failed"}}"#, "cancel"] {
+            let socket = MockLiveWebSocketTask(receiveSteps: event == "cancel" ? [.hang] : [.message(event)])
+            let session = try await GeminiLiveSTTProvider(
+                endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+                connector: MockLiveWebSocketConnector(tasks: [socket])
+            ).startSession()
+            if event == "cancel" { await session.cancel() }
+            await socket.checkClosedOnce()
+            do {
+                _ = try await session.finish()
+                Issue.record("Invalid session returned success")
+            } catch {
+                if event.contains("error") {
+                    #expect(STTError.hudMessage(for: error).contains("Gemini Live"))
+                }
+            }
+            await session.cancel()
+            await socket.checkClosedOnce()
+        }
+    }
+
     @Test("Resolves Gemini Live BidiGenerateContent WSS URL and authenticates strictly via x-goog-api-key header")
     func resolvesWebSocketURLAndSetupPayload() throws {
         let wsURL = try #require(

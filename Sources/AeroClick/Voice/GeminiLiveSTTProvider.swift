@@ -283,6 +283,8 @@ public struct GeminiLiveSTTProvider: LiveSTTProvider {
         var request = URLRequest(url: wsURL)
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
 
+        try Task.checkCancellation()
+        request.timeoutInterval = Double(setupTimeoutNanoseconds) / 1_000_000_000
         let wsTask = connector.connect(request: request)
         let session = GeminiLiveSTTSession(
             task: wsTask,
@@ -292,6 +294,10 @@ public struct GeminiLiveSTTProvider: LiveSTTProvider {
             finalizationTimeoutNanoseconds: finalizationTimeoutNanoseconds
         )
         await session.start()
+        if Task.isCancelled {
+            await session.cancel()
+            throw CancellationError()
+        }
         return session
     }
 }
@@ -321,9 +327,11 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
     private var state: State = .connecting
     private var pendingPCM = Data()
     private var finalizedSegments: [String] = []
-    private var latestInterim: String = ""
     private var receiveLoopTask: Task<Void, Never>?
-    private var setupWaiters: [CheckedContinuation<Void, Error>] = []
+    private var writerTask: Task<Void, Never>?
+    private var deadlineTask: Task<Void, Never>?
+    private var finishRequested = false
+    private var socketClosed = false
     private var completionWaiters: [CheckedContinuation<String, Error>] = []
 
     init(
@@ -340,142 +348,132 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
         self.finalizationTimeoutNanoseconds = finalizationTimeoutNanoseconds
     }
 
-    func start() async {
+    func start() {
+        // URLSession starts the handshake at resume(). The same deadline covers
+        // the initial send, setupComplete and activityStart, even before release.
+        armDeadline(setup: true)
         task.resume()
         receiveLoopTask = Task { [weak self] in
-            await self?.runReceiveLoop()
-        }
-        do {
-            try await task.send(.string(setupJSON))
-        } catch {
-            transitionToFailed(Self.mapTransportError(error))
+            guard let self, !Task.isCancelled else { return }
+            await self.runReceiveLoop()
         }
     }
 
     public func sendPCMChunk(_ pcmData: Data) async {
-        guard !pcmData.isEmpty else { return }
-        switch state {
-        case .connecting:
-            appendPendingPCM(pcmData)
-        case .streaming:
-            appendPendingPCM(pcmData)
-            await flushFrames(flushRemainder: false)
-        case .finishing, .completed, .failed, .cancelled:
+        guard !isTerminal, !finishRequested, !pcmData.isEmpty else { return }
+        guard pcmData.count <= Self.maxPendingPCMBytes - pendingPCM.count else {
+            // Never continue with a truncated utterance. Batch has the complete WAV.
+            transitionToFailed(STTError.networkTimeout)
             return
+        }
+        pendingPCM.append(pcmData)
+        if case .streaming = state, pendingPCM.count >= frameByteSize {
+            scheduleWriter()
         }
     }
 
     public func finish() async throws -> STTResult {
-        switch state {
-        case let .completed(rawText):
-            return try Self.makeValidatedResult(from: rawText)
-        case let .failed(err):
-            throw err
-        case .cancelled:
-            throw CancellationError()
-        case .connecting:
-            try await waitForSetupWithTimeout()
-        case .streaming, .finishing:
-            break
+        let transcript: String = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                switch state {
+                case let .completed(text): continuation.resume(returning: text)
+                case let .failed(error): continuation.resume(throwing: error)
+                case .cancelled: continuation.resume(throwing: CancellationError())
+                case .connecting, .streaming, .finishing:
+                    completionWaiters.append(continuation)
+                    guard !finishRequested else { return }
+                    finishRequested = true
+                    if case .streaming = state {
+                        armDeadline(setup: false)
+                        scheduleWriter()
+                    }
+                }
+            }
+        } onCancel: {
+            Task { await self.cancel() }
         }
-
-        if case let .completed(rawText) = state {
-            return try Self.makeValidatedResult(from: rawText)
-        }
-        if case let .failed(err) = state {
-            throw err
-        }
-
-        state = .finishing
-        await flushFrames(flushRemainder: true)
-
-        do {
-            try await task.send(.string(Self.activityEndJSON))
-        } catch {
-            let mapped = Self.mapTransportError(error)
-            transitionToFailed(mapped)
-            throw mapped
-        }
-
-        let rawTranscript = try await waitForCompletionWithTimeout()
-        cleanupSocket()
-        return try Self.makeValidatedResult(from: rawTranscript)
+        try Task.checkCancellation()
+        return try Self.makeValidatedResult(from: transcript)
     }
 
     public func cancel() async {
         guard !isTerminal else { return }
         state = .cancelled
-        pendingPCM.removeAll(keepingCapacity: false)
-        resumeAllSetupWaiters(with: .failure(CancellationError()))
-        resumeAllCompletionWaiters(with: .failure(CancellationError()))
         cleanupSocket()
+        resumeAllCompletionWaiters(with: .failure(CancellationError()))
     }
-
-    // MARK: - Internal State Transitions
 
     private var isTerminal: Bool {
         switch state {
-        case .completed, .failed, .cancelled:
-            return true
-        case .connecting, .streaming, .finishing:
-            return false
+        case .completed, .failed, .cancelled: true
+        case .connecting, .streaming, .finishing: false
         }
     }
 
-    private func appendPendingPCM(_ data: Data) {
-        let remaining = Self.maxPendingPCMBytes - pendingPCM.count
-        guard remaining > 0 else { return }
-        if data.count <= remaining {
-            pendingPCM.append(data)
-        } else {
-            pendingPCM.append(data.prefix(remaining))
+    private func armDeadline(setup: Bool) {
+        deadlineTask?.cancel()
+        let delay = setup ? setupTimeoutNanoseconds : finalizationTimeoutNanoseconds
+        deadlineTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            await self?.deadlineExpired()
         }
     }
 
-    private func flushFrames(flushRemainder: Bool) async {
-        while pendingPCM.count >= frameByteSize {
-            let frame = pendingPCM.prefix(frameByteSize)
-            pendingPCM.removeFirst(frameByteSize)
-            await sendPCMFrame(Data(frame))
-            if isTerminal { return }
-        }
-        if flushRemainder && !pendingPCM.isEmpty {
-            let tail = pendingPCM
-            pendingPCM.removeAll(keepingCapacity: false)
-            await sendPCMFrame(tail)
+    private func deadlineExpired() {
+        guard !Task.isCancelled else { return }
+        transitionToFailed(STTError.networkTimeout)
+    }
+
+    private func scheduleWriter() {
+        guard writerTask == nil else { return }
+        writerTask = Task { [weak self] in
+            await self?.drainFrames()
         }
     }
 
-    private func sendPCMFrame(_ frame: Data) async {
+    // Actor reentrancy permits finish() during a suspended send. Only this
+    // writer removes bytes or sends activityEnd, and rechecks after each await.
+    private func drainFrames() async {
+        defer { writerTask = nil }
         do {
-            let payload = try GeminiLiveSTTProvider.buildPCMFramePayload(frame)
-            try await task.send(.string(String(decoding: payload, as: UTF8.self)))
+            while case .streaming = state {
+                if pendingPCM.count >= frameByteSize || (finishRequested && !pendingPCM.isEmpty) {
+                    let frame = pendingPCM.prefix(frameByteSize)
+                    pendingPCM.removeFirst(frame.count)
+                    let payload = try GeminiLiveSTTProvider.buildPCMFramePayload(Data(frame))
+                    try await task.send(.string(String(decoding: payload, as: UTF8.self)))
+                } else {
+                    if finishRequested {
+                        state = .finishing
+                        try await task.send(.string(Self.activityEndJSON))
+                    }
+                    return
+                }
+            }
         } catch {
             transitionToFailed(Self.mapTransportError(error))
         }
     }
 
     private func runReceiveLoop() async {
+        do {
+            try await task.send(.string(setupJSON))
+        } catch {
+            transitionToFailed(Self.mapTransportError(error))
+            return
+        }
         while !Task.isCancelled && !isTerminal {
             do {
                 let message = try await task.receive()
+                guard !isTerminal else { return }
                 let events = GeminiLiveServerEvent.parse(message: message)
                 for event in events {
                     await handleServerEvent(event)
                     if isTerminal { break }
                 }
             } catch {
-                if !isTerminal {
-                    // If server closed right after delivering final transcript while finishing, honor the transcript.
-                    if case .finishing = state {
-                        let candidate = assembledTranscript()
-                        if !candidate.isEmpty {
-                            transitionToCompleted(candidate)
-                            break
-                        }
-                    }
-                    transitionToFailed(Self.mapTransportError(error))
-                }
+                transitionToFailed(Self.mapTransportError(error))
                 break
             }
         }
@@ -485,35 +483,37 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
         switch event {
         case .setupComplete:
             guard case .connecting = state else { return }
-            state = .streaming
             do {
                 try await task.send(.string(Self.activityStartJSON))
             } catch {
                 transitionToFailed(Self.mapTransportError(error))
                 return
             }
-            await flushFrames(flushRemainder: false)
-            resumeAllSetupWaiters(with: .success(()))
+            guard !isTerminal else { return }
+            state = .streaming
+            deadlineTask?.cancel()
+            if finishRequested { armDeadline(setup: false) }
+            scheduleWriter()
+            // Drain the pre-setup backlog before processing a queued end event.
+            await writerTask?.value
 
-        case let .interimTranscript(text):
-            latestInterim = text
+        case .interimTranscript, .activityEnd:
+            break
 
         case let .finalTranscript(text):
             finalizedSegments.append(text)
 
         case .generationComplete, .turnComplete:
-            let finalText = assembledTranscript()
-            transitionToCompleted(finalText)
-
-        case .activityEnd:
-            let finalText = assembledTranscript()
-            if !finalText.isEmpty {
-                transitionToCompleted(finalText)
+            guard case .finishing = state else {
+                // A premature end cannot certify audio still queued locally.
+                transitionToFailed(STTError.emptyTranscript)
+                return
             }
+            transitionToCompleted(finalizedSegments.joined())
 
         case let .serverError(code, message):
             let err: Error = code.map { STTError.httpError(statusCode: $0, message: message) }
-                ?? STTError.recognitionFailed(message)
+                ?? STTError.liveRecognitionFailed
             transitionToFailed(err)
 
         case .ignored:
@@ -521,129 +521,18 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
         }
     }
 
-    private func assembledTranscript() -> String {
-        let joined = finalizedSegments.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-        if !joined.isEmpty {
-            return joined
-        }
-        return latestInterim.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func waitForSetupWithTimeout() async throws {
-        switch state {
-        case .streaming, .finishing, .completed:
-            return
-        case let .failed(err):
-            throw err
-        case .cancelled:
-            throw CancellationError()
-        case .connecting:
-            break
-        }
-
-        let timeoutNs = setupTimeoutNanoseconds
-        let timeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: timeoutNs)
-            guard !Task.isCancelled else { return }
-            await self?.timeoutSetupIfStillConnecting()
-        }
-        defer { timeoutTask.cancel() }
-
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                switch state {
-                case .streaming, .finishing, .completed:
-                    cont.resume()
-                case let .failed(err):
-                    cont.resume(throwing: err)
-                case .cancelled:
-                    cont.resume(throwing: CancellationError())
-                case .connecting:
-                    setupWaiters.append(cont)
-                }
-            }
-        } onCancel: {
-            Task { await self.cancel() }
-        }
-    }
-
-    private func timeoutSetupIfStillConnecting() {
-        if case .connecting = state {
-            transitionToFailed(STTError.networkTimeout)
-        }
-    }
-
-    private func waitForCompletionWithTimeout() async throws -> String {
-        switch state {
-        case let .completed(text):
-            return text
-        case let .failed(err):
-            throw err
-        case .cancelled:
-            throw CancellationError()
-        case .connecting, .streaming, .finishing:
-            break
-        }
-
-        let timeoutNs = finalizationTimeoutNanoseconds
-        let timeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: timeoutNs)
-            guard !Task.isCancelled else { return }
-            await self?.timeoutFinalizationIfIncomplete()
-        }
-        defer { timeoutTask.cancel() }
-
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
-                switch state {
-                case let .completed(text):
-                    cont.resume(returning: text)
-                case let .failed(err):
-                    cont.resume(throwing: err)
-                case .cancelled:
-                    cont.resume(throwing: CancellationError())
-                case .connecting, .streaming, .finishing:
-                    completionWaiters.append(cont)
-                }
-            }
-        } onCancel: {
-            Task { await self.cancel() }
-        }
-    }
-
-    private func timeoutFinalizationIfIncomplete() {
-        guard !isTerminal else { return }
-        let partial = assembledTranscript()
-        if !partial.isEmpty {
-            transitionToCompleted(partial)
-        } else {
-            transitionToFailed(STTError.networkTimeout)
-        }
-    }
-
     private func transitionToCompleted(_ transcript: String) {
         guard !isTerminal else { return }
         state = .completed(transcript)
-        pendingPCM.removeAll(keepingCapacity: false)
-        resumeAllSetupWaiters(with: .success(()))
+        cleanupSocket()
         resumeAllCompletionWaiters(with: .success(transcript))
     }
 
     private func transitionToFailed(_ error: Error) {
         guard !isTerminal else { return }
         state = .failed(error)
-        pendingPCM.removeAll(keepingCapacity: false)
-        resumeAllSetupWaiters(with: .failure(error))
-        resumeAllCompletionWaiters(with: .failure(error))
         cleanupSocket()
-    }
-
-    private func resumeAllSetupWaiters(with result: Result<Void, Error>) {
-        let waiters = setupWaiters
-        setupWaiters.removeAll()
-        for waiter in waiters {
-            waiter.resume(with: result)
-        }
+        resumeAllCompletionWaiters(with: .failure(error))
     }
 
     private func resumeAllCompletionWaiters(with result: Result<String, Error>) {
@@ -655,6 +544,14 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
     }
 
     private func cleanupSocket() {
+        guard !socketClosed else { return }
+        socketClosed = true
+        pendingPCM = Data()
+        finalizedSegments.removeAll()
+        deadlineTask?.cancel()
+        deadlineTask = nil
+        writerTask?.cancel()
+        writerTask = nil
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         task.cancel(with: .normalClosure, reason: nil)
@@ -669,20 +566,17 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
 
     private static func mapTransportError(_ error: Error) -> Error {
         if error is CancellationError {
-            return CancellationError()
+            return STTError.networkError(code: URLError.cancelled.rawValue, message: "Live transport cancelled")
         }
         if let sttError = error as? STTError {
             return sttError
         }
         if let urlError = error as? URLError {
-            if urlError.code == .cancelled {
-                return CancellationError()
-            }
             if urlError.code == .timedOut {
                 return STTError.networkTimeout
             }
             return STTError.networkError(code: urlError.code.rawValue, message: urlError.localizedDescription)
         }
-        return STTError.recognitionFailed(DiagnosticReportRedactor.redact(error.localizedDescription))
+        return STTError.liveRecognitionFailed
     }
 }

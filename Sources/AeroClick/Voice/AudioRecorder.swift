@@ -412,7 +412,7 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
     public static let defaultTailDelayNanoseconds: UInt64 = 70_000_000 // 70ms tail drain (60-80ms target)
 
     private var onLevelUpdate: (@Sendable (Double) -> Void)?
-    private var onRouteLost: (@Sendable (AeroErrorCode) -> Void)?
+    private var onRouteLost: (@Sendable (AeroErrorCode, UInt64) -> Void)?
     private var onPCMChunk: (@Sendable (Data) -> Void)?
 
     public var currentSessionID: UInt64 {
@@ -527,7 +527,7 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
         lock.unlock()
     }
 
-    public func setRouteLostHandler(_ handler: (@Sendable (AeroErrorCode) -> Void)?) {
+    public func setRouteLostHandler(_ handler: (@Sendable (AeroErrorCode, UInt64) -> Void)?) {
         lock.lock()
         onRouteLost = handler
         lock.unlock()
@@ -563,7 +563,7 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
         guard inputDeviceAvailabilityProvider() else {
             AeroLogger.audio.warning("Blocked AVAudioEngine.start(): AUDIO_ROUTE_LOST")
             let routeCallback = currentRouteLostCallback()
-            routeCallback?(.audioRouteLost)
+            routeCallback?(.audioRouteLost, currentSessionID)
             throw AudioRecorderError.audioRouteLost
         }
 
@@ -780,28 +780,37 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
     /// Triggers an immediate engine invalidation & rebuild on the next capture (exposed for route/wake recovery).
     public func handleAudioEnvironmentChanged(reason: String) {
         let routeAvailable = inputDeviceAvailabilityProvider()
-        var shouldNotifyRouteLost = false
-        var routeCallback: (@Sendable (AeroErrorCode) -> Void)?
-
         lock.lock()
         engineNeedsRebuild = true
-        let wasRecording = isRecording
-        if wasRecording && !routeAvailable {
-            isRecording = false
-            shouldNotifyRouteLost = true
-            routeCallback = onRouteLost
+        // A replacement device can be available while the old tap is invalid.
+        // stopRecording already owns removal and the converter once it clears tapInstalled.
+        guard !isRecording || tapInstalled else {
+            lock.unlock()
+            return
         }
-        if !isRecording {
-            tearDownEngineLocked()
-        }
+        let lostSession = recordingSessionID
+        let routeCallback = isRecording ? onRouteLost : nil
+        let oldEngine = engine
+        let oldObserver = engineConfigObserver
+        let removeTap = tapInstalled
+        engine = nil
+        engineConfigObserver = nil
+        tapInstalled = false
+        isRecording = false
+        activeConverter = nil
+        activeTargetFormat = nil
+        pcmBuffer = Data()
         lock.unlock()
 
+        // Never hold the buffer lock while the audio thread drains its last callback.
+        if let oldObserver { NotificationCenter.default.removeObserver(oldObserver) }
+        if removeTap { oldEngine?.inputNode.removeTap(onBus: 0) }
+        oldEngine?.stop()
+        oldEngine?.reset()
         AeroLogger.audio.warning(
             "Audio route/environment changed (\(reason, privacy: .public)); routeAvailable=\(routeAvailable, privacy: .public)"
         )
-        if shouldNotifyRouteLost {
-            routeCallback?(.audioRouteLost)
-        }
+        routeCallback?(.audioRouteLost, lostSession)
     }
 
     // MARK: - Engine Lifecycle & Observers
@@ -899,7 +908,7 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
         }
     }
 
-    private func currentRouteLostCallback() -> (@Sendable (AeroErrorCode) -> Void)? {
+    private func currentRouteLostCallback() -> (@Sendable (AeroErrorCode, UInt64) -> Void)? {
         lock.lock()
         defer { lock.unlock() }
         return onRouteLost

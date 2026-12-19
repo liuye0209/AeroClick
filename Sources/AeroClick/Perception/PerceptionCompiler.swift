@@ -329,7 +329,7 @@ public enum PerceptionCompiler: Sendable {
             fusedElementCount: elements.count,
             ocrElapsedMilliseconds: ocrResult.elapsedMilliseconds,
             axTimedOutOrUnavailable: axTimedOutOrUnavailable,
-            perceptionError: perceptionError
+            perceptionError: perceptionError ?? (elements.isEmpty ? .perceptionFailed : nil)
         )
     }
 
@@ -354,6 +354,21 @@ public enum PerceptionCompiler: Sendable {
         return compiled.elementMap
     }
 
+    static func attemptOCR(
+        screenPermission: @Sendable () -> Bool = PermissionGate.isScreenRecordingGranted,
+        recognize: @Sendable () async throws -> ActiveWindowOCRScan
+    ) async -> (scan: ActiveWindowOCRScan?, error: AeroErrorCode?) {
+        do {
+            return (try await recognize(), nil)
+        } catch ScreenCaptureError.blackOrTransparentFrame {
+            return (nil, .screenCaptureBlackFrame)
+        } catch {
+            let reason: AeroErrorCode = screenPermission() ? .perceptionFailed : .tccScreenDenied
+            AeroLogger.perception.error("Active-window OCR failed [\(reason.rawValue, privacy: .public)]")
+            return (nil, reason)
+        }
+    }
+
     /// Captures and compiles the foreground active window in parallel:
     /// isolated `0.15s`-timeout AX extraction + single-frame Apple Vision local OCR.
     public static func compileActiveWindow(
@@ -376,21 +391,12 @@ public enum PerceptionCompiler: Sendable {
         )
         async let ocrAttemptTask: (scan: ActiveWindowOCRScan?, error: AeroErrorCode?) = {
             guard includeOCR else { return (nil, nil) }
-            do {
-                let scan = try await VisionOCR.recognizeActiveWindow(
+            return await attemptOCR {
+                try await VisionOCR.recognizeActiveWindow(
                     excludingWindowID: excludingWindowID,
                     display: display,
                     maxLongEdge: ScreenCapturer.defaultOCRMaxLongEdge
                 )
-                return (scan, nil)
-            } catch ScreenCaptureError.blackOrTransparentFrame {
-                return (nil, .screenCaptureBlackFrame)
-            } catch {
-                AeroLogger.perception.error("Active-window OCR capture failed: \(String(describing: error), privacy: .public)")
-                if !PermissionGate.isScreenRecordingGranted() {
-                    return (nil, .tccScreenDenied)
-                }
-                return (nil, nil)
             }
         }()
 

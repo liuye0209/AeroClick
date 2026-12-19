@@ -317,13 +317,16 @@ public struct ActionVerificationResult: Sendable, Equatable {
     public let passed: Bool
     public let failedExpectation: ActionExpectation?
     public let detail: String?
+    public let perceptionError: AeroErrorCode?
 
     public static let ok = ActionVerificationResult(passed: true, failedExpectation: nil, detail: nil)
 
-    public init(passed: Bool, failedExpectation: ActionExpectation?, detail: String?) {
+    public init(passed: Bool, failedExpectation: ActionExpectation?, detail: String?,
+                perceptionError: AeroErrorCode? = nil) {
         self.passed = passed
         self.failedExpectation = failedExpectation
         self.detail = detail
+        self.perceptionError = perceptionError
     }
 }
 
@@ -431,6 +434,9 @@ public protocol SystemInputDriver: Sendable {
 
 /// Production macOS `CGEvent` input driver supporting Unicode zh/en/ja text via `CGEventKeyboardSetUnicodeString`.
 public struct CGEventInputDriver: SystemInputDriver {
+    // The event tap must never treat a submitted shortcut as user confirmation.
+    static let eventMarker: Int64 = 0x4165726F436C6963
+
     public init() {}
 
     public func click(at axPoint: CGPoint, button: MouseButton) throws {
@@ -521,6 +527,8 @@ public struct CGEventInputDriver: SystemInputDriver {
         }
         down.flags = flags
         up.flags = flags
+        down.setIntegerValueField(.eventSourceUserData, value: Self.eventMarker)
+        up.setIntegerValueField(.eventSourceUserData, value: Self.eventMarker)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
     }
@@ -699,11 +707,22 @@ public final class ActionExecutor {
 
             case let .ocrContains(expectedText):
                 if cachedOCRMap == nil {
-                    if let ocrScanner, let scan = try? await ocrScanner.scanActiveWindowOCR() {
+                    guard let ocrScanner else {
+                        return ActionVerificationResult(
+                            passed: false, failedExpectation: expectation, detail: "OCR unavailable"
+                        )
+                    }
+                    do {
+                        let scan = try await ocrScanner.scanActiveWindowOCR()
+                        try Task.checkCancellation()
                         currentElementMap = scan.elementMap
                         cachedOCRMap = scan.elementMap
-                    } else {
-                        cachedOCRMap = currentElementMap
+                    } catch {
+                        let reason = (error as? ScreenCaptureError)?.errorCode ?? .perceptionFailed
+                        return ActionVerificationResult(
+                            passed: false, failedExpectation: expectation, detail: reason.rawValue,
+                            perceptionError: reason
+                        )
                     }
                 }
                 guard let map = cachedOCRMap, map.fuzzyFind(text: expectedText) != nil else {
@@ -755,7 +774,7 @@ public final class ActionExecutor {
             [.clickElement(id: id, button: button, highRisk: highRisk)],
             on: display,
             stateMachine: &stateMachine,
-            allowHighRisk: allowHighRisk
+            confirmFirstAction: allowHighRisk
         )
     }
 
@@ -871,6 +890,7 @@ public final class ActionExecutor {
             }
 
             let scan = try await ocrScanner.scanActiveWindowOCR()
+            try Task.checkCancellation()
             currentElementMap = scan.elementMap
 
             if let matched = scan.elementMap.findFirst(matching: { predicate($0.label) }) {
@@ -974,7 +994,19 @@ public final class ActionExecutor {
         _ actions: [AssistantAction],
         on display: DisplayBounds,
         stateMachine: inout AssistantStateMachine,
-        allowHighRisk: Bool = false
+        confirmFirstAction: Bool = false
+    ) async throws -> ActionBatchOutcome {
+        try await execute(actions, on: display, stateMachine: &stateMachine,
+                          confirmFirstAction: confirmFirstAction, validate: { try Task.checkCancellation() })
+    }
+
+    // The pipeline owns the live safety state. A batch only owns its local phase.
+    func execute(
+        _ actions: [AssistantAction],
+        on display: DisplayBounds,
+        stateMachine: inout AssistantStateMachine,
+        confirmFirstAction: Bool,
+        validate: @MainActor () throws -> Void
     ) async throws -> ActionBatchOutcome {
         guard !actions.isEmpty else {
             stateMachine.resetToIdle()
@@ -989,11 +1021,11 @@ public final class ActionExecutor {
         var downgradedCount = 0
         var expectedCursorLocation = mouseLocationProvider?.currentMouseAXLocation()
 
+        defer {
+            if Task.isCancelled { stateMachine.emergencyStop() }
+        }
         for (index, action) in actions.enumerated() {
-            if Task.isCancelled {
-                stateMachine.emergencyStop()
-                throw CancellationError()
-            }
+            try validate()
 
             if stateMachine.safetyMode == .execute,
                Self.isAutomatedInputAction(action),
@@ -1015,7 +1047,7 @@ public final class ActionExecutor {
             }
 
             if stateMachine.safetyMode == .execute,
-               !allowHighRisk,
+               !(index == 0 && confirmFirstAction),
                let reason = Self.highRiskReason(for: action, elementMap: currentElementMap)
             {
                 try transitionToConfirming(&stateMachine)
@@ -1036,12 +1068,10 @@ public final class ActionExecutor {
                 action,
                 on: display,
                 safetyMode: stateMachine.safetyMode,
+                validate: validate,
                 expectedCursorLocation: &expectedCursorLocation
             )
-            if Task.isCancelled {
-                stateMachine.emergencyStop()
-                throw CancellationError()
-            }
+            try validate()
             if let movedDistance = stepResult.userMouseMovedDistance {
                 AeroLogger.trigger.warning("Paused automation mid-step due to user mouse movement (\(movedDistance, privacy: .public)pt > 24pt)")
                 stateMachine.emergencyStop()
@@ -1113,6 +1143,7 @@ public final class ActionExecutor {
         _ action: AssistantAction,
         on display: DisplayBounds,
         safetyMode: ExecutionSafetyMode,
+        validate: @MainActor () throws -> Void,
         expectedCursorLocation: inout CGPoint?
     ) async throws -> StepResult {
         switch action {
@@ -1277,8 +1308,10 @@ public final class ActionExecutor {
             try inputDriver.hotkey(key: binding.key, modifiers: binding.modifiers)
             if let query, !query.isEmpty {
                 await inputDriver.sleep(milliseconds: 80)
+                try validate()
                 try inputDriver.typeText(query)
                 if submit {
+                    try validate()
                     try inputDriver.hotkey(key: "return", modifiers: [])
                 }
             }
@@ -1312,6 +1345,7 @@ public final class ActionExecutor {
             }
 
             let beforeHash = try? await hashProbe?.captureCurrentFrameHash()
+            try validate()
             let (deltaX, deltaY) = Self.scrollStepDelta(
                 direction: direction,
                 viewportFraction: viewportFraction,
@@ -1323,10 +1357,12 @@ public final class ActionExecutor {
                 expectedCursorLocation = axPoint
             }
             await inputDriver.sleep(milliseconds: max(0, settleMilliseconds))
+            try validate()
             if let moved = detectUserMouseMovement(from: expectedCursorLocation) {
                 return StepResult(downgraded: false, unchangedStopHash: nil, userMouseMovedDistance: moved)
             }
             let afterHash = try? await hashProbe?.captureCurrentFrameHash()
+            try validate()
 
             if let beforeHash,
                let afterHash,
@@ -1361,7 +1397,7 @@ public final class ActionExecutor {
             let axPoint = target.map { CoordinateMapper.normalizedToAX($0, on: display) }
             var previousHash: UInt64?
             for _ in 1...clampedSteps {
-                if Task.isCancelled { return .executed }
+                try validate()
                 if let moved = detectUserMouseMovement(from: expectedCursorLocation) {
                     return StepResult(downgraded: false, unchangedStopHash: nil, userMouseMovedDistance: moved)
                 }
@@ -1370,10 +1406,12 @@ public final class ActionExecutor {
                     expectedCursorLocation = axPoint
                 }
                 await inputDriver.sleep(milliseconds: max(0, settleMilliseconds))
+                try validate()
                 if let moved = detectUserMouseMovement(from: expectedCursorLocation) {
                     return StepResult(downgraded: false, unchangedStopHash: nil, userMouseMovedDistance: moved)
                 }
                 let scan = try await ocrScanner.scanActiveWindowOCR()
+                try validate()
                 currentElementMap = scan.elementMap
                 if let matched = scan.elementMap.fuzzyFind(text: query) {
                     let localRect = CoordinateMapper.normalizedRectToOverlayLocal(matched.normalizedFrame, on: display)

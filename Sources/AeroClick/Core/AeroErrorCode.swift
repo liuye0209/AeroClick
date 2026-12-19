@@ -14,6 +14,7 @@ public enum AeroErrorCode: String, Codable, Sendable, Equatable, CaseIterable, L
     case micSignalTooLow = "MIC_SIGNAL_TOO_LOW"
     case audioRouteLost = "AUDIO_ROUTE_LOST"
     case screenCaptureBlackFrame = "SCREEN_CAPTURE_BLACK_FRAME"
+    case perceptionFailed = "PERCEPTION_FAILED"
     case tapCreateFailed = "TAP_CREATE_FAILED"
     case tapNoEventsReceived = "TAP_NO_EVENTS_RECEIVED"
     case safeModeActive = "SAFE_MODE_ACTIVE"
@@ -42,6 +43,8 @@ public enum AeroErrorCode: String, Codable, Sendable, Equatable, CaseIterable, L
             return "当前无可用音频输入设备或音频路由已断开，已暂停录音。"
         case .screenCaptureBlackFrame:
             return "截图校验命中全黑或全透明帧（常见于 macOS 15+ 录屏权限静默失效），已自动进入安全模式。"
+        case .perceptionFailed:
+            return "界面识别失败，已暂停自动键鼠操作。"
         case .tapCreateFailed:
             return "无法创建全局 CGEventTap，请检查辅助功能权限或冲突软件。"
         case .tapNoEventsReceived:
@@ -75,6 +78,8 @@ public enum AeroErrorCode: String, Codable, Sendable, Equatable, CaseIterable, L
             return "请重新连接麦克风或在「系统设置 → 声音 → 输入」中选择有效的输入设备后重试。"
         case .screenCaptureBlackFrame:
             return "请前往「系统设置 → 隐私与安全性 → 录屏」取消并重新勾选 AeroClick，重启后在诊断页点击「截图校验」解除安全模式。"
+        case .perceptionFailed:
+            return "请确认目标窗口可见，在诊断面板运行截图校验后重试。"
         case .tapCreateFailed:
             return "请授予辅助功能权限，并检查诊断页中的 CGGetEventTapList 是否存在冲突进程。"
         case .tapNoEventsReceived:

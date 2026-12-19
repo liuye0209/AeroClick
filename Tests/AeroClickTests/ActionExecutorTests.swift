@@ -188,7 +188,7 @@ struct ActionExecutorTests {
                 pendingActions,
                 on: display,
                 stateMachine: &stateMachine,
-                allowHighRisk: true
+                confirmFirstAction: true
             )
             #expect(stateMachine.phase == .idle)
             #expect(driver.events == [

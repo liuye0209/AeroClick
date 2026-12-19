@@ -134,6 +134,12 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         )
+        recorder.setRouteLostHandler { [weak recorder, weak commandPipeline] _, lostSession in
+            Task { @MainActor in
+                guard recorder?.currentSessionID == lostSession else { return }
+                commandPipeline?.handleAudioRouteLost()
+            }
+        }
         // P1 Hard Invariant #3: Never call commandPipeline.prepare() unconditionally on launch;
         // AudioRecorder only prepares/starts AVAudioEngine after verifying microphone TCC `.authorized`.
 

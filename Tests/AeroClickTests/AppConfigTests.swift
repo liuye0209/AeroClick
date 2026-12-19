@@ -256,6 +256,11 @@ struct AppConfigTests {
         #expect(fromRefKeychain == ResolvedSecret(value: "kc-ref-token", source: .keychain))
     }
 
+    @Test("The default test store is isolated from the system Keychain")
+    func isolatedSecretStore() {
+        #expect(AppConfigStore.defaultSecretStore is InMemorySecretStore)
+    }
+
     @Test("InMemorySecretStore validates empty account/value and supports write/update/delete")
     func inMemorySecretStoreValidationAndCRUD() throws {
         let store = InMemorySecretStore()

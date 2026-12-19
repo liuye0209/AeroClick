@@ -128,6 +128,15 @@ struct PerceptionCompilerTests {
         #expect(compiled.elementMap.fuzzyFind(text: "missing") == nil)
     }
 
+    @Test("An empty AX and OCR snapshot always blocks blind input")
+    func emptyPerceptionIsUnsafe() {
+        let snapshot = PerceptionCompiler.compile(
+            appName: "Mock", bundleIdentifier: nil, windowTitle: nil, windowAXFrame: nil,
+            rawRoot: nil, ocrResult: .empty, display: display, axTimedOutOrUnavailable: true
+        )
+        #expect(snapshot.perceptionError != nil)
+    }
+
     @Test("Enforces maxElements cap and filters out empty OCR lines")
     func enforcesMaxElementsCap() {
         let windowFrame = CGRect(x: 0, y: 0, width: 1440, height: 900)

@@ -77,6 +77,36 @@ public struct URLSessionHTTPTransport: HTTPDataTransport {
     }
 }
 
+/// Shared by speech recognition and planning. Never include the server's body in the HUD.
+enum HTTPFailureKind: String, Sendable {
+    case invalidParameters = "请求参数无效"
+    case unauthorized = "API Key 无效或未授权"
+    case forbidden = "权限或配额受限"
+    case unavailable = "模型不可用或地址错误"
+    case rateLimited = "触发限流"
+    case client = "请求错误"
+    case server = "服务异常"
+    case other = ""
+
+    init(status: Int) {
+        switch status {
+        case 400: self = .invalidParameters
+        case 401: self = .unauthorized
+        case 403: self = .forbidden
+        case 404: self = .unavailable
+        case 429: self = .rateLimited
+        case 400..<500: self = .client
+        case 500..<600: self = .server
+        default: self = .other
+        }
+    }
+
+    static func message(_ status: Int) -> String {
+        let reason = Self(status: status).rawValue
+        return reason.isEmpty ? "HTTP \(status)" : "HTTP \(status) \(reason)"
+    }
+}
+
 public enum STTError: Error, Sendable, Equatable {
     case emptyAudio
     case emptyTranscript
@@ -89,6 +119,7 @@ public enum STTError: Error, Sendable, Equatable {
     case appleSpeechUnauthorized(status: String)
     case appleSpeechUnavailable
     case recognitionFailed(String)
+    case liveRecognitionFailed
 
     public static func hudMessage(for error: Error) -> String {
         if let sttError = error as? STTError {
@@ -115,24 +146,15 @@ public enum STTError: Error, Sendable, Equatable {
                     return "识别失败：网络错误(\(code))"
                 }
             case let .httpError(statusCode, _):
-                switch statusCode {
-                case 401, 403:
-                    return "识别失败：HTTP \(statusCode) Key 无效"
-                case 429:
-                    return "识别失败：HTTP 429 触发限流"
-                case 400..<500:
-                    return "识别失败：HTTP \(statusCode) 请求错误"
-                case 500..<600:
-                    return "识别失败：HTTP \(statusCode) 服务异常"
-                default:
-                    return "识别失败：HTTP \(statusCode)"
-                }
+                return "识别失败：\(HTTPFailureKind.message(statusCode))"
             case .decodingFailed:
                 return "识别失败：响应解析失败"
             case .appleSpeechUnauthorized:
                 return "识别失败：本地语音未授权"
             case .appleSpeechUnavailable:
                 return "识别失败：本地识别不可用"
+            case .liveRecognitionFailed:
+                return "识别失败：Gemini Live 转写出错"
             case .recognitionFailed:
                 return "识别失败：本地转写出错"
             }
@@ -173,9 +195,18 @@ public enum STTTranscriptCleaner: Sendable {
         }
     }
 
+    // Anchor to the utterance so "输入 …" / "search for …" can quote a refusal.
+    private static let refusalPatterns = [
+        #"(?i)^(?:[“"']\s*)?(?:as an ai\b|(?:(?:i['’]m |i am )?sorry[,.! ]+(?:but )?)?i (?:can(?:not|'t|’t| not)|am unable to) (?:assist|help|comply|provide|transcribe|fulfill)\b)"#,
+        #"^[「“"]?(?:(?:很|非常)?抱歉|对不起|對不起)?[，,。！!\s]*(?:作为(?:一个)?(?:人工智能|AI)|我(?:无法|無法|不能|没法)(?:为您|为你|為您|為你)?(?:协助|協助|帮助|幫助|提供帮助|提供協助|满足|完成该请求|转写|轉寫))"#,
+    ]
+
     public static func cleanAndValidate(_ raw: String) -> String? {
         let cleaned = clean(raw)
-        return hasMeaningfulContent(cleaned) ? cleaned : nil
+        guard hasMeaningfulContent(cleaned),
+              !refusalPatterns.contains(where: { cleaned.range(of: $0, options: .regularExpression) != nil })
+        else { return nil }
+        return cleaned
     }
 }
 
