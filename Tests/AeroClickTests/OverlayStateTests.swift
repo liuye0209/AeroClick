@@ -57,4 +57,123 @@ struct OverlayStateTests {
         #expect(state.ripple == nil)
         #expect(state.annotationStrokes.isEmpty)
     }
+
+    @Test("Transient startup HUD clamps below notch and auto-dismisses after duration")
+    @MainActor
+    func transientHUDClampsAndAutoDismisses() async {
+        let display = DisplayBounds(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 945),
+            primaryScreenHeight: 982,
+            safeTopInset: 37
+        )
+        let state = OverlayState()
+        let hudText = "AeroClick 已就绪 (⌥⌘D演示 / ⌥⌘I检测)"
+
+        state.showTransientHUD(hudText, on: display, durationSeconds: 0.05)
+
+        #expect(state.subtitle?.text == hudText)
+        #expect((state.subtitle?.anchor.y ?? 0) >= display.safeTopInset + 18)
+
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        #expect(state.subtitle == nil)
+    }
+
+    @Test("Transient HUD auto-dismiss does not clear a newer subtitle that replaced it")
+    @MainActor
+    func transientHUDDoesNotClearNewerSubtitle() async {
+        let display = DisplayBounds(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 863),
+            primaryScreenHeight: 900,
+            safeTopInset: 37
+        )
+        let state = OverlayState()
+        state.showTransientHUD("Initial HUD", on: display, durationSeconds: 0.04)
+        state.showSubtitle("Pinned message", anchor: CGPoint(x: 500, y: 120), display: display)
+
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(state.subtitle?.text == "Pinned message")
+    }
+
+    @Test("OverlayState notifies visibility transitions and clearAllOnDismiss clears boxes too")
+    @MainActor
+    func overlayStateVisibilityTransitionsAndAutoClear() async {
+        let display = DisplayBounds(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 863),
+            primaryScreenHeight: 900,
+            safeTopInset: 37
+        )
+        let state = OverlayState()
+        var events: [Bool] = []
+        state.onVisibilityChanged = { visible in
+            events.append(visible)
+        }
+
+        state.showBox(CGRect(x: 10, y: 20, width: 100, height: 40), label: "[1] btn")
+        state.showTransientHUD("SoM Ready", on: display, durationSeconds: 0.04, clearAllOnDismiss: true)
+        #expect(events == [true])
+        #expect(state.hasVisibleContent)
+
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        #expect(state.boxes.isEmpty)
+        #expect(state.subtitle == nil)
+        #expect(!state.hasVisibleContent)
+        #expect(events == [true, false])
+    }
+
+    @Test("OverlayPanelController starts ordered out and calls orderOut when idle or cleared")
+    @MainActor
+    func overlayPanelControllerOrdersOutWhenIdle() async {
+        let spyWindow = SpyOverlayWindow(frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
+        let state = OverlayState()
+        let controller = OverlayPanelController(state: state, window: spyWindow)
+
+        #expect(spyWindow.orderFrontCount == 0)
+        #expect(spyWindow.orderOutCount == 1)
+        #expect(!controller.isPanelVisible)
+
+        controller.showTransientHUD("Ready", durationSeconds: 0.04)
+        #expect(spyWindow.orderFrontCount == 1)
+        #expect(controller.isPanelVisible)
+
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        #expect(spyWindow.orderOutCount == 2)
+        #expect(!controller.isPanelVisible)
+
+        controller.setInteractionMode(.annotation)
+        #expect(controller.isPanelVisible)
+        #expect(spyWindow.ignoresMouseEvents == false)
+
+        controller.setInteractionMode(.passthrough)
+        #expect(!controller.isPanelVisible)
+        #expect(spyWindow.ignoresMouseEvents == true)
+        #expect(spyWindow.orderOutCount == 3)
+    }
+}
+
+@MainActor
+private final class SpyOverlayWindow: OverlayWindowControlling {
+    var frame: CGRect
+    var ignoresMouseEvents: Bool = true
+    var windowNumber: Int = 42
+    var orderFrontCount = 0
+    var orderOutCount = 0
+
+    init(frame: CGRect) {
+        self.frame = frame
+    }
+
+    func setFrame(_ frameRect: CGRect, display flag: Bool) {
+        self.frame = frameRect
+    }
+
+    func orderFrontRegardless() {
+        orderFrontCount += 1
+    }
+
+    func orderOut(_ sender: Any?) {
+        orderOutCount += 1
+    }
 }

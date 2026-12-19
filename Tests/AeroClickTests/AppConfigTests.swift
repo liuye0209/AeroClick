@@ -17,7 +17,7 @@ struct AppConfigTests {
         #expect(path.hasSuffix("/.config/aeroclick/config.json"))
     }
 
-    @Test("Loading missing file returns default Option A config")
+    @Test("Loading missing file returns default silent direct-control config with execute mode")
     func loadMissingFileReturnsDefaultConfig() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -26,26 +26,48 @@ struct AppConfigTests {
         let config = try AppConfigStore.load(from: missingURL)
 
         #expect(config == AppConfig.default)
-        #expect(config.interactionMode == .guideOnly)
+        #expect(config.interactionMode == .execute)
         #expect(config.voice.sttStrategy == .cloudFirst)
-        #expect(config.tts.provider == .systemAVSpeech)
+        #expect(config.voice.pushToTalkHotkey == "control+option+space")
     }
 
-    @Test("Saving and reloading preserves all fields")
-    func saveAndReloadRoundTrip() throws {
+    @Test("loadOrCreateDefault auto-generates config.json template on first launch without overwriting existing file")
+    func loadOrCreateDefaultGeneratesTemplateOnce() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configURL = dir.appendingPathComponent("config.json")
+        #expect(!FileManager.default.fileExists(atPath: configURL.path))
+
+        let created = try AppConfigStore.loadOrCreateDefault(at: configURL)
+        #expect(FileManager.default.fileExists(atPath: configURL.path))
+        #expect(created == AppConfig.default)
+
+        var customized = created
+        customized.activeProvider = .openAICompatible
+        try AppConfigStore.save(customized, to: configURL)
+
+        let reloaded = try AppConfigStore.loadOrCreateDefault(at: configURL)
+        #expect(reloaded.activeProvider == .openAICompatible)
+    }
+
+    @Test("Saving and reloading preserves all fields and tolerates legacy authorizedExecute value")
+    func saveAndReloadRoundTripAndLegacyModeDecode() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let fileURL = dir.appendingPathComponent("nested/config.json")
         var config = AppConfig.default
-        config.interactionMode = .authorizedExecute
+        config.interactionMode = .guideOnly
         config.activeProvider = .gemini
-        config.voice.pushToTalkHotkey = "option+space"
-        config.tts.provider = .fishAudio
+        config.voice.pushToTalkHotkey = "command+shift+space"
 
         try AppConfigStore.save(config, to: fileURL)
         let loaded = try AppConfigStore.load(from: fileURL)
         #expect(loaded == config)
+
+        let legacyMode = try JSONDecoder().decode(ExecutionSafetyMode.self, from: Data("\"authorizedExecute\"".utf8))
+        #expect(legacyMode == .execute)
     }
 
     @Test("Corrupted JSON throws AppConfigError.decodingFailed")
@@ -75,5 +97,184 @@ struct AppConfigTests {
         #expect(AppConfigStore.resolveSecret("$UNSET_API_KEY", envVar: nil, environment: env) == nil)
         #expect(AppConfigStore.resolveSecret(nil, envVar: "EMPTY_KEY", environment: env) == nil)
         #expect(AppConfigStore.resolveSecret("direct-token", envVar: nil, environment: env) == "direct-token")
+    }
+
+    @Test("VoiceConfig defaults sttLanguage to zh, tolerates legacy JSON without sttLanguage, and normalizes auto/empty")
+    func voiceConfigSTTLanguageDefaultsAndLegacyDecode() throws {
+        #expect(AppConfig.default.voice.sttLanguage == "zh")
+        #expect(AppConfig.default.voice.effectiveSTTLanguage == "zh")
+
+        var autoVoice = AppConfig.default.voice
+        autoVoice.sttLanguage = "AUTO"
+        #expect(autoVoice.effectiveSTTLanguage == nil)
+
+        autoVoice.sttLanguage = "   "
+        #expect(autoVoice.effectiveSTTLanguage == nil)
+
+        autoVoice.sttLanguage = " en "
+        #expect(autoVoice.effectiveSTTLanguage == "en")
+
+        // Legacy config.json without sttLanguage field must decode with default "zh"
+        let legacyVoiceJSON = """
+        {
+          "sttStrategy": "cloudFirst",
+          "sttEndpointURL": "https://api.groq.com/openai/v1/audio/transcriptions",
+          "sttModel": "whisper-large-v3-turbo",
+          "sttAPIKeyEnv": "GROQ_API_KEY",
+          "pushToTalkHotkey": "control+option+space"
+        }
+        """
+        let decoded = try JSONDecoder().decode(VoiceConfig.self, from: Data(legacyVoiceJSON.utf8))
+        #expect(decoded.sttLanguage == "zh")
+        #expect(decoded.allowExternalListenURL == false)
+        #expect(AppConfig.default.voice.allowExternalListenURL == false)
+    }
+
+    @Test("resolveSecretWithSource classifies config, env, and missing accurately without leaking values")
+    func resolveSecretWithSourceClassification() {
+        let env = ["GROQ_API_KEY": "gsk-env-token"]
+
+        let fromConfig = AppConfigStore.resolveSecretWithSource("gsk-direct", envVar: "GROQ_API_KEY", environment: env)
+        #expect(fromConfig == ResolvedSecret(value: "gsk-direct", source: .config))
+
+        let fromEnvRef = AppConfigStore.resolveSecretWithSource("$GROQ_API_KEY", envVar: nil, environment: env)
+        #expect(fromEnvRef == ResolvedSecret(value: "gsk-env-token", source: .env))
+
+        let fromEnvFallback = AppConfigStore.resolveSecretWithSource(nil, envVar: "GROQ_API_KEY", environment: env)
+        #expect(fromEnvFallback == ResolvedSecret(value: "gsk-env-token", source: .env))
+
+        let missing = AppConfigStore.resolveSecretWithSource("$UNSET", envVar: "MISSING_KEY", environment: env)
+        #expect(missing == ResolvedSecret(value: nil, source: .missing))
+        #expect(missing.isPresent == false)
+    }
+
+    @Test("Default OpenAI-compatible apiKeyEnv is DEEPSEEK_API_KEY and legacy config.json with dead routing keys decodes cleanly")
+    func defaultDeepSeekEnvAndLegacyRoutingDecode() throws {
+        #expect(AppConfig.default.providers.openAICompatible.apiKeyEnv == "DEEPSEEK_API_KEY")
+
+        // Legacy config.json containing deprecated textAXProvider/complexTaskProvider and custom apiKeyEnv
+        let legacyJSON = """
+        {
+          "interactionMode": "execute",
+          "activeProvider": "openAICompatible",
+          "providers": {
+            "openAICompatible": {
+              "baseURL": "https://api.deepseek.com/v1",
+              "model": "deepseek-chat",
+              "apiKeyEnv": "CUSTOM_OPENAI_KEY"
+            },
+            "gemini": {
+              "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+              "model": "gemini-2.5-flash",
+              "apiKeyEnv": "GEMINI_API_KEY"
+            },
+            "claude": {
+              "baseURL": "https://api.anthropic.com/v1",
+              "model": "claude-sonnet-4-20250514",
+              "apiKeyEnv": "ANTHROPIC_API_KEY"
+            },
+            "cliBridge": {
+              "executablePath": "/usr/bin/env",
+              "arguments": ["gemini", "-p"],
+              "timeoutSeconds": 45
+            }
+          },
+          "routing": {
+            "textAXProvider": "openAICompatible",
+            "visionProvider": "gemini",
+            "complexTaskProvider": "cliBridge"
+          },
+          "voice": {
+            "sttStrategy": "cloudFirst",
+            "sttEndpointURL": "https://api.groq.com/openai/v1/audio/transcriptions",
+            "sttModel": "whisper-large-v3-turbo",
+            "sttLanguage": "zh",
+            "sttAPIKeyEnv": "GROQ_API_KEY",
+            "pushToTalkHotkey": "control+option+space"
+          }
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.providers.openAICompatible.apiKeyEnv == "CUSTOM_OPENAI_KEY")
+        #expect(decoded.routing.visionProvider == .gemini)
+    }
+
+    @Test("resolveSecretWithSource follows Keychain -> config.json -> env priority with trim and accurate SecretSource")
+    func secretStoreThreeTierPriorityAndTrimming() throws {
+        #expect(AppConfigStore.isRunningTests == true)
+
+        let store = InMemorySecretStore(["GROQ_API_KEY": "  kc-groq-secret  "])
+        let env = ["GROQ_API_KEY": "  env-groq-secret  "]
+
+        // 1. Keychain wins over config.json and env
+        let fromKeychain = AppConfigStore.resolveSecretWithSource(
+            "cfg-groq-secret",
+            envVar: "GROQ_API_KEY",
+            environment: env,
+            secretStore: store
+        )
+        #expect(fromKeychain == ResolvedSecret(value: "kc-groq-secret", source: .keychain))
+
+        // 2. Whitespace-only Keychain falls back to trimmed config.json
+        let whitespaceStore = InMemorySecretStore(["GROQ_API_KEY": "   \n\t  "])
+        let fromConfig = AppConfigStore.resolveSecretWithSource(
+            "  cfg-groq-secret  ",
+            envVar: "GROQ_API_KEY",
+            environment: env,
+            secretStore: whitespaceStore
+        )
+        #expect(fromConfig == ResolvedSecret(value: "cfg-groq-secret", source: .config))
+
+        // 3. Empty Keychain + whitespace config falls back to trimmed env
+        try store.delete(account: "GROQ_API_KEY")
+        let fromEnv = AppConfigStore.resolveSecretWithSource(
+            "   ",
+            envVar: "GROQ_API_KEY",
+            environment: env,
+            secretStore: store
+        )
+        #expect(fromEnv == ResolvedSecret(value: "env-groq-secret", source: .env))
+
+        // 4. All empty/whitespace -> missing
+        let missing = AppConfigStore.resolveSecretWithSource(
+            "  ",
+            envVar: "GROQ_API_KEY",
+            environment: ["GROQ_API_KEY": "  "],
+            secretStore: store
+        )
+        #expect(missing == ResolvedSecret(value: nil, source: .missing))
+
+        // 5. Keychain also resolves $VAR references before env
+        try AppConfigStore.storeSecret("  kc-ref-token  ", account: "DEEPSEEK_API_KEY", secretStore: store)
+        let fromRefKeychain = AppConfigStore.resolveSecretWithSource(
+            "$DEEPSEEK_API_KEY",
+            envVar: nil,
+            environment: ["DEEPSEEK_API_KEY": "env-ds"],
+            secretStore: store
+        )
+        #expect(fromRefKeychain == ResolvedSecret(value: "kc-ref-token", source: .keychain))
+    }
+
+    @Test("InMemorySecretStore validates empty account/value and supports write/update/delete")
+    func inMemorySecretStoreValidationAndCRUD() throws {
+        let store = InMemorySecretStore()
+        #expect(store.read(account: "DEEPSEEK_API_KEY") == nil)
+
+        #expect(throws: SecretStoreError.emptyAccount) {
+            try store.write("sk-123", account: "   ")
+        }
+        #expect(throws: SecretStoreError.emptyValue) {
+            try store.write("   ", account: "DEEPSEEK_API_KEY")
+        }
+
+        try store.write("  sk-first  ", account: " DEEPSEEK_API_KEY ")
+        #expect(store.read(account: "DEEPSEEK_API_KEY") == "sk-first")
+
+        try store.write("sk-updated", account: "DEEPSEEK_API_KEY")
+        #expect(store.read(account: "DEEPSEEK_API_KEY") == "sk-updated")
+
+        try store.delete(account: "DEEPSEEK_API_KEY")
+        #expect(store.read(account: "DEEPSEEK_API_KEY") == nil)
     }
 }

@@ -12,13 +12,6 @@ public enum STTStrategy: String, Codable, Sendable, Equatable {
     case appleNative
 }
 
-public enum TTSProviderKind: String, Codable, Sendable, Equatable {
-    case systemAVSpeech
-    case fishAudio
-    case cosyVoice
-    case edgeTTS
-}
-
 public struct ProviderEndpointConfig: Codable, Sendable, Equatable {
     public var baseURL: String
     public var model: String
@@ -65,18 +58,41 @@ public struct ProvidersConfig: Codable, Sendable, Equatable {
 }
 
 public struct RoutingConfig: Codable, Sendable, Equatable {
-    public var textAXProvider: AIProviderKind
     public var visionProvider: AIProviderKind
-    public var complexTaskProvider: AIProviderKind
 
-    public init(
-        textAXProvider: AIProviderKind,
-        visionProvider: AIProviderKind,
-        complexTaskProvider: AIProviderKind
-    ) {
-        self.textAXProvider = textAXProvider
+    private enum CodingKeys: String, CodingKey {
+        case visionProvider
+    }
+
+    public init(visionProvider: AIProviderKind = .gemini) {
         self.visionProvider = visionProvider
-        self.complexTaskProvider = complexTaskProvider
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // Legacy unused keys (`textAXProvider`, `complexTaskProvider`) are intentionally ignored.
+        self.visionProvider = try container.decodeIfPresent(AIProviderKind.self, forKey: .visionProvider) ?? .gemini
+    }
+}
+
+public enum SecretSource: String, Codable, Sendable, Equatable {
+    case keychain
+    case config
+    case env
+    case missing
+}
+
+public struct ResolvedSecret: Sendable, Equatable {
+    public let value: String?
+    public let source: SecretSource
+
+    public var isPresent: Bool {
+        value != nil
+    }
+
+    public init(value: String?, source: SecretSource) {
+        self.value = value
+        self.source = source
     }
 }
 
@@ -84,41 +100,83 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
     public var sttStrategy: STTStrategy
     public var sttEndpointURL: String
     public var sttModel: String
+    public var sttLiveModel: String
+    public var enableLiveSTT: Bool
+    public var sttLanguage: String
     public var sttAPIKeyEnv: String
+    public var sttAPIKey: String?
+    public var localWhisperEndpoint: String?
     public var pushToTalkHotkey: String
-    public var wakeWordEnabled: Bool
-    public var vadSilenceMilliseconds: Int
+    public var allowExternalListenURL: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case sttStrategy
+        case sttEndpointURL
+        case sttModel
+        case sttLiveModel
+        case enableLiveSTT
+        case sttLanguage
+        case sttAPIKeyEnv
+        case sttAPIKey
+        case localWhisperEndpoint
+        case pushToTalkHotkey
+        case allowExternalListenURL
+    }
 
     public init(
         sttStrategy: STTStrategy,
         sttEndpointURL: String,
         sttModel: String,
+        sttLiveModel: String = "gemini-transcribe-live-1",
+        enableLiveSTT: Bool = true,
+        sttLanguage: String = "zh",
         sttAPIKeyEnv: String,
+        sttAPIKey: String? = nil,
+        localWhisperEndpoint: String? = nil,
         pushToTalkHotkey: String,
-        wakeWordEnabled: Bool,
-        vadSilenceMilliseconds: Int
+        allowExternalListenURL: Bool = false
     ) {
         self.sttStrategy = sttStrategy
         self.sttEndpointURL = sttEndpointURL
         self.sttModel = sttModel
+        self.sttLiveModel = sttLiveModel
+        self.enableLiveSTT = enableLiveSTT
+        self.sttLanguage = sttLanguage
         self.sttAPIKeyEnv = sttAPIKeyEnv
+        self.sttAPIKey = sttAPIKey
+        self.localWhisperEndpoint = localWhisperEndpoint
         self.pushToTalkHotkey = pushToTalkHotkey
-        self.wakeWordEnabled = wakeWordEnabled
-        self.vadSilenceMilliseconds = vadSilenceMilliseconds
+        self.allowExternalListenURL = allowExternalListenURL
     }
-}
 
-public struct TTSConfig: Codable, Sendable, Equatable {
-    public var provider: TTSProviderKind
-    public var endpointURL: String
-    public var voiceID: String
-    public var apiKeyEnv: String
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.sttStrategy = try container.decode(STTStrategy.self, forKey: .sttStrategy)
+        self.sttEndpointURL = try container.decode(String.self, forKey: .sttEndpointURL)
+        self.sttModel = try container.decode(String.self, forKey: .sttModel)
+        self.sttLiveModel = try container.decodeIfPresent(String.self, forKey: .sttLiveModel) ?? "gemini-transcribe-live-1"
+        self.enableLiveSTT = try container.decodeIfPresent(Bool.self, forKey: .enableLiveSTT) ?? true
+        self.sttLanguage = try container.decodeIfPresent(String.self, forKey: .sttLanguage) ?? "zh"
+        self.sttAPIKeyEnv = try container.decode(String.self, forKey: .sttAPIKeyEnv)
+        self.sttAPIKey = try container.decodeIfPresent(String.self, forKey: .sttAPIKey)
+        self.localWhisperEndpoint = try container.decodeIfPresent(String.self, forKey: .localWhisperEndpoint)
+        self.pushToTalkHotkey = try container.decode(String.self, forKey: .pushToTalkHotkey)
+        self.allowExternalListenURL = try container.decodeIfPresent(Bool.self, forKey: .allowExternalListenURL) ?? false
+    }
 
-    public init(provider: TTSProviderKind, endpointURL: String, voiceID: String, apiKeyEnv: String) {
-        self.provider = provider
-        self.endpointURL = endpointURL
-        self.voiceID = voiceID
-        self.apiKeyEnv = apiKeyEnv
+    /// Returns the trimmed ISO language code to send to cloud STT, or `nil` when `"auto"` or empty.
+    public var effectiveSTTLanguage: String? {
+        Self.normalizedSTTLanguage(sttLanguage)
+    }
+
+    public static func normalizedSTTLanguage(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.caseInsensitiveCompare("auto") == .orderedSame {
+            return nil
+        }
+        return trimmed
     }
 }
 
@@ -128,36 +186,33 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var providers: ProvidersConfig
     public var routing: RoutingConfig
     public var voice: VoiceConfig
-    public var tts: TTSConfig
 
     public init(
         interactionMode: ExecutionSafetyMode,
         activeProvider: AIProviderKind,
         providers: ProvidersConfig,
         routing: RoutingConfig,
-        voice: VoiceConfig,
-        tts: TTSConfig
+        voice: VoiceConfig
     ) {
         self.interactionMode = interactionMode
         self.activeProvider = activeProvider
         self.providers = providers
         self.routing = routing
         self.voice = voice
-        self.tts = tts
     }
 
     public static let `default` = AppConfig(
-        interactionMode: .guideOnly,
+        interactionMode: .execute,
         activeProvider: .gemini,
         providers: ProvidersConfig(
             openAICompatible: ProviderEndpointConfig(
                 baseURL: "https://api.deepseek.com/v1",
                 model: "deepseek-chat",
-                apiKeyEnv: "OPENAI_API_KEY"
+                apiKeyEnv: "DEEPSEEK_API_KEY"
             ),
             gemini: ProviderEndpointConfig(
                 baseURL: "https://generativelanguage.googleapis.com/v1beta",
-                model: "gemini-2.5-flash",
+                model: "gemini-4-hydrogen",
                 apiKeyEnv: "GEMINI_API_KEY"
             ),
             claude: ProviderEndpointConfig(
@@ -172,24 +227,16 @@ public struct AppConfig: Codable, Sendable, Equatable {
             )
         ),
         routing: RoutingConfig(
-            textAXProvider: .openAICompatible,
-            visionProvider: .gemini,
-            complexTaskProvider: .cliBridge
+            visionProvider: .gemini
         ),
         voice: VoiceConfig(
             sttStrategy: .cloudFirst,
-            sttEndpointURL: "https://api.groq.com/openai/v1/audio/transcriptions",
-            sttModel: "whisper-large-v3-turbo",
-            sttAPIKeyEnv: "GROQ_API_KEY",
-            pushToTalkHotkey: "rightOption",
-            wakeWordEnabled: false,
-            vadSilenceMilliseconds: 900
-        ),
-        tts: TTSConfig(
-            provider: .systemAVSpeech,
-            endpointURL: "https://api.fish.audio/v1/tts",
-            voiceID: "",
-            apiKeyEnv: "FISH_AUDIO_API_KEY"
+            sttEndpointURL: "https://generativelanguage.googleapis.com/v1beta",
+            sttModel: "gemini-transcribe-1",
+            sttLanguage: "zh",
+            sttAPIKeyEnv: "GEMINI_API_KEY",
+            sttAPIKey: nil,
+            pushToTalkHotkey: "control+option+space"
         )
     )
 }
@@ -227,6 +274,16 @@ public enum AppConfigStore: Sendable {
         }
     }
 
+    /// Loads existing user config or writes the default template on first launch.
+    @discardableResult
+    public static func loadOrCreateDefault(at url: URL = defaultConfigURL) throws -> AppConfig {
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try save(.default, to: url)
+            return .default
+        }
+        return try load(from: url)
+    }
+
     public static func save(_ config: AppConfig, to url: URL = defaultConfigURL) throws {
         let directory = url.deletingLastPathComponent()
         do {
@@ -240,23 +297,102 @@ public enum AppConfigStore: Sendable {
         }
     }
 
-    /// Resolves a secret from an optional direct value (supporting `$ENV_VAR` or `${ENV_VAR}` syntax)
+    /// Detects SwiftPM / XCTest execution so unit tests never touch real macOS Keychain.
+    public static var isRunningTests: Bool {
+        let env = ProcessInfo.processInfo.environment
+        if env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestBundlePath"] != nil
+            || env["SWIFT_TESTING_ENABLED"] != nil
+        {
+            return true
+        }
+        let processName = ProcessInfo.processInfo.processName.lowercased()
+        if processName.contains("xctest") || processName.contains("swiftpm-testing-helper") {
+            return true
+        }
+        if ProcessInfo.processInfo.arguments.contains(where: { $0.lowercased().contains("swiftpm-testing-helper") || $0.hasSuffix(".xctest") }) {
+            return true
+        }
+        return NSClassFromString("XCTestCase") != nil
+    }
+
+    /// Production default reads macOS Keychain; test runtime isolates into an empty InMemorySecretStore.
+    public static var defaultSecretStore: any SecretStore {
+        isRunningTests ? InMemorySecretStore() : KeychainSecretStore()
+    }
+
+    /// Writes a secret into the secret store (e.g., macOS Keychain) without erasing plaintext fields in config.json.
+    public static func storeSecret(
+        _ value: String,
+        account: String,
+        secretStore: any SecretStore = defaultSecretStore
+    ) throws {
+        try secretStore.write(value, account: account)
+    }
+
+    /// Deletes a secret from the secret store.
+    public static func deleteSecret(
+        account: String,
+        secretStore: any SecretStore = defaultSecretStore
+    ) throws {
+        try secretStore.delete(account: account)
+    }
+
+    /// Resolves a secret along with its source using priority: `Keychain → config.json → env`.
+    /// Never returns an unresolved `$...` placeholder.
+    public static func resolveSecretWithSource(
+        _ rawValue: String?,
+        envVar: String?,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        secretStore: any SecretStore = defaultSecretStore
+    ) -> ResolvedSecret {
+        let trimmedEnvVar = nonEmpty(envVar)
+        let trimmedRaw = nonEmpty(rawValue)
+        let referencedVar = trimmedRaw.flatMap(extractEnvVarName(from:))
+
+        // 1. Keychain (highest priority): check explicit envVar account first, then referenced $VAR account.
+        if let account = trimmedEnvVar, let fromKeychain = nonEmpty(secretStore.read(account: account)) {
+            return ResolvedSecret(value: fromKeychain, source: .keychain)
+        }
+        if let refAccount = referencedVar, refAccount != trimmedEnvVar,
+           let fromKeychain = nonEmpty(secretStore.read(account: refAccount))
+        {
+            return ResolvedSecret(value: fromKeychain, source: .keychain)
+        }
+
+        // 2. config.json direct value (or explicit $VAR reference into env).
+        if let raw = trimmedRaw {
+            if let refVar = referencedVar {
+                if let resolved = nonEmpty(environment[refVar]) {
+                    return ResolvedSecret(value: resolved, source: .env)
+                }
+                return ResolvedSecret(value: nil, source: .missing)
+            }
+            return ResolvedSecret(value: raw, source: .config)
+        }
+
+        // 3. Process environment variable fallback.
+        if let account = trimmedEnvVar, let resolved = nonEmpty(environment[account]) {
+            return ResolvedSecret(value: resolved, source: .env)
+        }
+
+        return ResolvedSecret(value: nil, source: .missing)
+    }
+
+    /// Resolves a secret from Keychain, an optional direct value (supporting `$ENV_VAR` / `${ENV_VAR}`),
     /// or a fallback environment variable name. Never returns an unresolved `$...` placeholder.
     public static func resolveSecret(
         _ rawValue: String?,
         envVar: String?,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        secretStore: any SecretStore = defaultSecretStore
     ) -> String? {
-        if let raw = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            if let referencedVar = extractEnvVarName(from: raw) {
-                return nonEmpty(environment[referencedVar])
-            }
-            return raw
-        }
-        if let envVar = envVar?.trimmingCharacters(in: .whitespacesAndNewlines), !envVar.isEmpty {
-            return nonEmpty(environment[envVar])
-        }
-        return nil
+        resolveSecretWithSource(
+            rawValue,
+            envVar: envVar,
+            environment: environment,
+            secretStore: secretStore
+        ).value
     }
 
     private static func extractEnvVarName(from token: String) -> String? {

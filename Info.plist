@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>AeroClick</string>
+    <key>CFBundleExecutable</key>
+    <string>AeroClick</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.local.aeroclick</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>AeroClick</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.local.aeroclick.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>aeroclick</string>
+            </array>
+        </dict>
+    </array>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.2</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>AeroClick 需要辅助功能权限以监听全局触发键、读取当前窗口 UI 树并在你授权时执行点击与输入操作。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>AeroClick 仅在无障碍 UI 树信息不足或诊断/看图时按需截取目标窗口画面（已排除自身覆盖层）。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>AeroClick 需要麦克风权限以接收你的语音指令并进行中/英/日语音识别。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>AeroClick 在切换本地语音识别或云端回退时，会使用系统原生语音识别。</string>
+</dict>
+</plist>

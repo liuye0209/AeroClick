@@ -5,3 +5,22 @@ dist/
 *.xcworkspace
 .DS_Store
 DerivedData/
+*.[wW][aA][vV]
+
+# Local configuration and credentials
+.env
+.env.*
+*.env
+config.json
+config.local.*
+secrets.*
+.secrets*
+credentials.*
+*.pem
+*.p12
+*.pfx
+*.key
+*.keychain*
+*.token
+*.secret
+*.local.json

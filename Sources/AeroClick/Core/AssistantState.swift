@@ -9,8 +9,24 @@ public enum AssistantPhase: String, Codable, Sendable, Equatable {
 }
 
 public enum ExecutionSafetyMode: String, Codable, Sendable, Equatable {
+    case execute
     case guideOnly
-    case authorizedExecute
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        switch raw {
+        case "execute", "authorizedExecute":
+            self = .execute
+        case "guideOnly":
+            self = .guideOnly
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown ExecutionSafetyMode: \(raw)"
+            )
+        }
+    }
 }
 
 public enum OverlayInteractionMode: String, Codable, Sendable, Equatable {
@@ -26,15 +42,35 @@ public struct AssistantStateMachine: Sendable, Equatable {
     public private(set) var phase: AssistantPhase
     public private(set) var safetyMode: ExecutionSafetyMode
     public private(set) var overlayMode: OverlayInteractionMode
+    public private(set) var safeModeReason: AeroErrorCode?
 
     public init(
         phase: AssistantPhase = .idle,
-        safetyMode: ExecutionSafetyMode = .guideOnly,
-        overlayMode: OverlayInteractionMode = .passthrough
+        safetyMode: ExecutionSafetyMode = .execute,
+        overlayMode: OverlayInteractionMode = .passthrough,
+        safeModeReason: AeroErrorCode? = nil
     ) {
         self.phase = phase
         self.safetyMode = safetyMode
         self.overlayMode = overlayMode
+        self.safeModeReason = safeModeReason
+    }
+
+    public var isBusy: Bool {
+        phase != .idle
+    }
+
+    public var isSafeModeActive: Bool {
+        safeModeReason != nil
+    }
+
+    public mutating func enterSafeMode(reason: AeroErrorCode) {
+        safeModeReason = reason
+        phase = .idle
+    }
+
+    public mutating func exitSafeMode() {
+        safeModeReason = nil
     }
 
     public mutating func transition(to next: AssistantPhase) throws {
@@ -44,12 +80,27 @@ public struct AssistantStateMachine: Sendable, Equatable {
         phase = next
     }
 
+    public mutating func approveConfirmation() throws {
+        guard phase == .confirming else {
+            throw AssistantTransitionError.invalidTransition(from: phase, to: .acting)
+        }
+        phase = .acting
+    }
+
+    public mutating func cancelConfirmation() {
+        phase = .idle
+    }
+
+    public mutating func emergencyStop() {
+        phase = .idle
+    }
+
     public mutating func resetToIdle() {
         phase = .idle
     }
 
     public mutating func toggleSafetyMode() {
-        safetyMode = (safetyMode == .guideOnly) ? .authorizedExecute : .guideOnly
+        safetyMode = (safetyMode == .execute) ? .guideOnly : .execute
     }
 
     public mutating func setSafetyMode(_ mode: ExecutionSafetyMode) {

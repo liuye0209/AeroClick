@@ -122,9 +122,24 @@ public final class OverlayState {
     public var arrows: [OverlayArrow] = []
     public var subtitle: OverlaySubtitle?
     public var annotationStrokes: [AnnotationStroke] = []
-    public var interactionMode: OverlayInteractionMode = .passthrough
+    public var interactionMode: OverlayInteractionMode = .passthrough {
+        didSet {
+            notifyVisibilityIfNeeded()
+        }
+    }
 
+    /// MainActor callback triggered whenever `hasVisibleContent` transitions between idle (`false`) and active (`true`).
+    @ObservationIgnored
+    public var onVisibilityChanged: (@MainActor (Bool) -> Void)?
+
+    @ObservationIgnored
+    private var lastReportedVisibility = false
+    @ObservationIgnored
     private var animationTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var hudTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var activeHUDToken: UUID?
 
     public init() {}
 
@@ -140,13 +155,18 @@ public final class OverlayState {
 
     public func showBox(_ rect: CGRect, label: String? = nil) {
         boxes.append(OverlayBox(rect: rect, label: label))
+        notifyVisibilityIfNeeded()
     }
 
     public func showArrow(from: CGPoint, to: CGPoint) {
         arrows.append(OverlayArrow(from: from, to: to))
+        notifyVisibilityIfNeeded()
     }
 
     public func showSubtitle(_ text: String, anchor: CGPoint, display: DisplayBounds? = nil) {
+        hudTask?.cancel()
+        hudTask = nil
+        activeHUDToken = nil
         let safeAnchor: CGPoint
         if let display {
             safeAnchor = CoordinateMapper.clampToSafeOverlayLocal(anchor, on: display, margin: 18)
@@ -154,10 +174,44 @@ public final class OverlayState {
             safeAnchor = anchor
         }
         subtitle = OverlaySubtitle(text: text, anchor: safeAnchor)
+        notifyVisibilityIfNeeded()
+    }
+
+    /// Displays a notch-safe floating HUD pill near the top of the active display and auto-dismisses it.
+    public func showTransientHUD(
+        _ text: String,
+        on display: DisplayBounds,
+        durationSeconds: Double = 2.0,
+        clearAllOnDismiss: Bool = false
+    ) {
+        hudTask?.cancel()
+        let token = UUID()
+        activeHUDToken = token
+
+        let rawAnchor = CoordinateMapper.normalizedToOverlayLocal(NormalizedPoint(x: 500, y: 72), on: display)
+        let safeAnchor = CoordinateMapper.clampToSafeOverlayLocal(rawAnchor, on: display, margin: 22)
+        subtitle = OverlaySubtitle(text: text, anchor: safeAnchor)
+        notifyVisibilityIfNeeded()
+
+        let clampedDuration = max(0.01, durationSeconds)
+        let sleepNs = UInt64(clampedDuration * 1_000_000_000)
+        hudTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: sleepNs)
+            guard let self, !Task.isCancelled, self.activeHUDToken == token else { return }
+            if clearAllOnDismiss {
+                self.clearAll()
+            } else {
+                self.subtitle = nil
+                self.activeHUDToken = nil
+                self.hudTask = nil
+                self.notifyVisibilityIfNeeded()
+            }
+        }
     }
 
     public func beginAnnotationStroke(at point: CGPoint) {
         annotationStrokes.append(AnnotationStroke(points: [point]))
+        notifyVisibilityIfNeeded()
     }
 
     public func appendAnnotationPoint(_ point: CGPoint) {
@@ -170,24 +224,30 @@ public final class OverlayState {
 
     public func clearAnnotations() {
         annotationStrokes.removeAll(keepingCapacity: false)
+        notifyVisibilityIfNeeded()
     }
 
     /// Releases every active visual element and cancels in-flight animations immediately.
     public func clearAll() {
         animationTask?.cancel()
         animationTask = nil
+        hudTask?.cancel()
+        hudTask = nil
+        activeHUDToken = nil
         cursor = nil
         ripple = nil
         boxes.removeAll(keepingCapacity: false)
         arrows.removeAll(keepingCapacity: false)
         subtitle = nil
         annotationStrokes.removeAll(keepingCapacity: false)
+        notifyVisibilityIfNeeded()
     }
 
     public func flyCursor(from start: CGPoint, to end: CGPoint, durationSeconds: Double = 0.45) {
         animationTask?.cancel()
         cursor = FlyingCursor(start: start, end: end, progress: 0)
         ripple = nil
+        notifyVisibilityIfNeeded()
 
         animationTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -250,5 +310,13 @@ public final class OverlayState {
             ripple?.progress = CGFloat(step) / CGFloat(rippleSteps)
         }
         ripple = nil
+        notifyVisibilityIfNeeded()
+    }
+
+    private func notifyVisibilityIfNeeded() {
+        let visible = hasVisibleContent
+        guard visible != lastReportedVisibility else { return }
+        lastReportedVisibility = visible
+        onVisibilityChanged?(visible)
     }
 }

@@ -2,10 +2,20 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 
+@MainActor
+protocol OverlayWindowControlling: AnyObject {
+    var frame: CGRect { get }
+    var ignoresMouseEvents: Bool { get set }
+    var windowNumber: Int { get }
+    func setFrame(_ frameRect: CGRect, display flag: Bool)
+    func orderFrontRegardless()
+    func orderOut(_ sender: Any?)
+}
+
 /// Non-activating transparent borderless panel that sits above normal and full-screen spaces
 /// without stealing focus or capturing mouse events in default passthrough mode.
 @MainActor
-final class OverlayPanel: NSPanel {
+final class OverlayPanel: NSPanel, OverlayWindowControlling {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
@@ -32,22 +42,41 @@ final class OverlayPanel: NSPanel {
 @MainActor
 public final class OverlayPanelController: NSObject {
     public let state: OverlayState
-    private let panel: OverlayPanel
+    public private(set) var isPanelVisible: Bool = false
+    private let panel: any OverlayWindowControlling
     private var currentScreen: NSScreen?
 
-    public init(state: OverlayState = OverlayState()) {
-        self.state = state
+    public convenience init(state: OverlayState = OverlayState()) {
         let screen = Self.resolveActiveScreen()
-        self.currentScreen = screen
         let initialFrame = screen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        self.panel = OverlayPanel(contentRect: initialFrame)
-        super.init()
-
+        let realPanel = OverlayPanel(contentRect: initialFrame)
         let hostingView = NSHostingView(rootView: OverlayCanvasView(state: state))
         hostingView.wantsLayer = true
         hostingView.layer?.backgroundColor = NSColor.clear.cgColor
-        panel.contentView = hostingView
-        panel.orderFrontRegardless()
+        realPanel.contentView = hostingView
+        self.init(state: state, window: realPanel, initialScreen: screen)
+    }
+
+    init(
+        state: OverlayState,
+        window: any OverlayWindowControlling,
+        initialScreen: NSScreen? = nil
+    ) {
+        self.state = state
+        self.panel = window
+        self.currentScreen = initialScreen
+        super.init()
+
+        self.state.onVisibilityChanged = { [weak self] visible in
+            self?.applyPanelVisibility(visible)
+        }
+
+        if state.hasVisibleContent {
+            applyPanelVisibility(true)
+        } else {
+            panel.orderOut(nil)
+            isPanelVisible = false
+        }
 
         NotificationCenter.default.addObserver(
             self,
@@ -61,7 +90,7 @@ public final class OverlayPanelController: NSObject {
         syncToActiveScreen()
     }
 
-    /// Stable CGWindowID used by Milestone 2's `SCContentFilter` to exclude AeroClick's own overlay.
+    /// Stable CGWindowID used by `SCContentFilter` to exclude AeroClick's own overlay.
     public var windowID: CGWindowID {
         CGWindowID(panel.windowNumber)
     }
@@ -85,7 +114,10 @@ public final class OverlayPanelController: NSObject {
         if panel.frame != screen.frame {
             panel.setFrame(screen.frame, display: true)
         }
-        panel.orderFrontRegardless()
+        if state.hasVisibleContent && !isPanelVisible {
+            panel.orderFrontRegardless()
+            isPanelVisible = true
+        }
     }
 
     public func setInteractionMode(_ mode: OverlayInteractionMode) {
@@ -94,15 +126,65 @@ public final class OverlayPanelController: NSObject {
         if mode == .passthrough {
             state.clearAnnotations()
         }
+        applyPanelVisibility(state.hasVisibleContent)
     }
 
     public func playDemo() {
         syncToActiveScreen()
         state.playDemo(on: currentDisplayBounds)
+        applyPanelVisibility(state.hasVisibleContent)
+    }
+
+    public func showTransientHUD(
+        _ text: String,
+        durationSeconds: Double = 1.5,
+        clearAllOnDismiss: Bool = false
+    ) {
+        syncToActiveScreen()
+        state.showTransientHUD(
+            text,
+            on: currentDisplayBounds,
+            durationSeconds: durationSeconds,
+            clearAllOnDismiss: clearAllOnDismiss
+        )
+        applyPanelVisibility(state.hasVisibleContent)
+    }
+
+    public func showPinnedHUD(_ text: String) {
+        syncToActiveScreen()
+        let display = currentDisplayBounds
+        let anchor = CoordinateMapper.normalizedToOverlayLocal(NormalizedPoint(x: 500, y: 72), on: display)
+        state.showSubtitle(text, anchor: anchor, display: display)
+        applyPanelVisibility(state.hasVisibleContent)
+    }
+
+    public func showStartupHUD(hotkeyDisplay: String = "右 ⌥") {
+        showTransientHUD("AeroClick 已就绪 (按住 \(hotkeyDisplay))", durationSeconds: 1.5)
     }
 
     public func clearAll() {
         state.clearAll()
+        applyPanelVisibility(state.hasVisibleContent)
+    }
+
+    private func applyPanelVisibility(_ visible: Bool) {
+        if visible {
+            if let screen = Self.resolveActiveScreen() {
+                currentScreen = screen
+                if panel.frame != screen.frame {
+                    panel.setFrame(screen.frame, display: true)
+                }
+            }
+            if !isPanelVisible {
+                panel.orderFrontRegardless()
+                isPanelVisible = true
+            }
+        } else {
+            if isPanelVisible {
+                panel.orderOut(nil)
+                isPanelVisible = false
+            }
+        }
     }
 
     private static func resolveActiveScreen() -> NSScreen? {
@@ -111,5 +193,19 @@ public final class OverlayPanelController: NSObject {
             return screenUnderCursor
         }
         return NSScreen.main ?? NSScreen.screens.first
+    }
+}
+
+extension OverlayPanelController: SilentHUDFeedback {
+    public func showStatus(_ text: String, durationSeconds: Double?) {
+        if let durationSeconds {
+            showTransientHUD(text, durationSeconds: durationSeconds)
+        } else {
+            showPinnedHUD(text)
+        }
+    }
+
+    public func clear() {
+        clearAll()
     }
 }

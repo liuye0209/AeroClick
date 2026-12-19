@@ -4,34 +4,49 @@
 - **Unified Naming**: Package, executable target, and Swift module are all named **`AeroClick`**.
 - **Bundle ID**: Fixed as `com.local.aeroclick` (never change, to preserve macOS TCC Accessibility / Screen Recording / Microphone grants).
 - **User Config Path**: `~/.config/aeroclick/config.json` (API keys must be read from environment variables or user config at runtime — never hardcoded in source or committed).
-- **Build System**: **Pure SwiftPM (`Package.swift`) only.** Never generate or commit `.xcodeproj` or `.xcworkspace`.
+- **Build System**: **Pure SwiftPM (`Package.swift`) only.** Never generate or commit `.xcodeproj` or `.xcworkspace`. Zero third-party dependencies (Apple system frameworks only).
 - **Target Platform**: `macOS 14.2+`, ARM64 native (`Apple Silicon`), Swift 6 strict concurrency (`0` warnings, `0` errors).
-- **Distribution / Local Run**: Always package via `scripts/run_app.sh` into `dist/AeroClick.app` with complete `Info.plist` permission descriptions and ad-hoc signing (`codesign --force --deep --sign -`).
+- **Distribution / Local Run**: Always package via `scripts/build_app.sh` into `~/Applications/AeroClick.app` (using root `Info.plist` with `CFBundleURLTypes = aeroclick` and non-sandboxed `AeroClick.entitlements` with `com.apple.security.device.audio-input = true`). Signing MUST resolve `SIGN_IDENTITY` (default `"AeroClick Dev"`, or an explicit 40-char SHA-1) from `security find-identity -v -p codesigning` to a unique 40-char SHA-1 hash (aborting on 0 or duplicate matches) and pass that SHA-1 to `codesign` with Hardened Runtime (`--options runtime --timestamp=none`); ad-hoc (`-`) fallback is forbidden, `codesign -dr -` MUST NOT contain `cdhash`, and `codesign -d --entitlements :-` MUST include `com.apple.security.device.audio-input`. `scripts/build_app.sh` removes legacy `dist/AeroClick.app`, clears `com.apple.quarantine`, and refreshes LaunchServices (`lsregister -u/-f`). `scripts/run_app.sh` is a thin wrapper calling `scripts/build_app.sh` + `open ~/Applications/AeroClick.app`. Never run `swift run` or bare `.build/.../AeroClick` binaries.
 
 ## 2. Fanless MacBook Air Thermal & Memory Redlines
-- **No Resident Heavy Local Models**: Never bundle or keep resident local Whisper large models, local LLMs, or heavy local TTS engines in-process.
+- **No Resident Heavy Local Models**: Never bundle or keep resident local Whisper large models, local LLMs, or local TTS engines in-process.
 - **Idle Budget**: Resident memory **< 80 MB**, idle CPU **< 2%**, sustained idle GPU **0%**.
-- **Release-on-Complete**: Screenshot buffers (`CGImage`/`Data`), audio PCM buffers, and AX UI tree snapshots must be released immediately after each request finishes.
-- **Non-Blocking Event Taps**: Global `CGEvent` tap callbacks must never block, do I/O, or hold locks — perform millisecond-level state checks only and dispatch work asynchronously via `Task`.
+- **Idle Overlay Order-Out**: `OverlayPanelController` MUST call `orderOut(nil)` whenever idle/cleared and only order front while actively displaying HUD, SoM boxes, animations, or Annotation Mode.
+- **Zero Always-On Microphone**: Never run a 300–500 ms always-on pre-roll microphone ring buffer at idle (prevents macOS orange mic indicator and Bluetooth HFP profile switching). Never call `AVAudioEngine.prepare()` unconditionally at launch — `AudioRecorder` strictly verifies microphone TCC `.authorized` and valid default input route before creating/preparing/starting `AVAudioEngine`, watches `AVAudioEngineConfigurationChange` + `NSWorkspace.didWakeNotification` + CoreAudio `kAudioHardwarePropertyDefaultInputDevice` for automatic rebuild/route-loss recovery (`AUDIO_ROUTE_LOST`), and releases audio buffers immediately on release.
+- **Release-on-Complete**: Screenshot buffers (`CGImage`/`Data`), audio PCM buffers, and AX UI tree snapshots must be released inside `autoreleasepool` immediately after each request finishes.
+- **Zero Mouse-Polling Timers**: Never run periodic mouse-tracking `Timer` loops — use event-driven `CGEventTap` (Right Option Push-to-Talk), Carbon `RegisterEventHotKey` (`⌥⌘D`, `⌥⌘I`), and on-demand `NSEvent.mouseLocation` reads only.
 
-## 3. Core Architecture Constraints
+## 3. Core Architecture Constraints (Silent Voice Direct-Control Spec)
+- **Silent-Action Product Principle (只干活、不说话)**: Zero TTS voice output, zero cloned voice, zero filler audio, zero AI chat/explanation text, and zero HUD token statistics. Visual feedback is limited to a minimal 1.5s top HUD status pill (e.g. `🎙️ 聆听中`, `✓ 已打开 微信`).
 - **Swift 6 Concurrency Hygiene**: All AppKit (`NSApplication`, `NSPanel`, `NSStatusItem`) and SwiftUI state mutations must be `@MainActor`-isolated; cross-actor DTOs and geometry types must conform to `Sendable`.
 - **Overlay Isolation**: Overlay `NSPanel` must stay `isOpaque = false`, `.clear`, `.nonactivatingPanel`, `ignoresMouseEvents = true` by default (switchable to `false` only in Annotation Mode), and excluded from `ScreenCaptureKit` via `SCContentFilter`.
-- **Four-Tier Token-Saver Pipeline**:
-  - Tier 1 (Default, 0 image tokens): `AXUIElement` interactive UI tree compression.
-  - Tier 2 (On-demand vision): `ScreenCaptureKit` ROI capture (excluding AeroClick overlay) scaled to ≤ 1024 px long edge, JPEG 70%, gated by fast perceptual hash (dHash).
-  - Tier 3 (Action Batching): Structured JSON short action sequences (`point`/`box`/`arrow`/`click`/`type`/`hotkey`), with `Guide Only` vs `Authorized Execute` switch and non-intrusive confirmation before high-risk actions.
-  - Tier 4 (Prompt Caching): Static System Prompt + JSON Schema pinned at top; dynamic AX tree / transcript / screenshot appended to latest user message with short sliding window (4–6 turns).
-- **Voice Pipeline (Option A — Cloud-First)**:
-  - Cloud-first: Gemini native audio direct pass-through + OpenAI-compatible `/audio/transcriptions` (e.g., Groq Whisper / relay) for fast zh/en/ja auto-detection.
-  - Fallback: macOS `SFSpeechRecognizer` when no cloud key is configured.
-  - Language Lock: Match user language strictly (`zh` / `en` / `ja`) in text, `"lang"` JSON field, and TTS voice.
-  - TTS: `TTSProvider` protocol with Fish Audio / CosyVoice cloud cloning adapters + zero-cost `AVSpeechSynthesizer` (and optional Edge-TTS) fallback.
+- **0-Token Local Fast Path (`LocalFastPath`)**:
+  - High-frequency commands such as `"打开微信"`, `"启动浏览器"`, `"open Safari"`, or `"打开 github.com"` match locally before touching Perception or LLM (0 Token, 0 screen capture, instant execution via `NSWorkspace`).
+- **Local Perception Compiler (SoM Index Table) + Local OCR Closed Loop**:
+  - **Safe Timeout-Guarded AX (`AXTreeExtractor`)**: Never force `AXEnhancedUserInterface` on Chrome/Electron apps. Enforce `AXUIElementSetMessagingTimeout` at **`0.15s`** on an isolated serial background queue (`AXExtractorRunner`) and abandon immediately on timeout.
+  - **Apple Vision Local OCR (`VisionOCR`)**: Reuse a single active-window `ScreenCaptureKit` frame inside `autoreleasepool`, run native `VNRecognizeTextRequest` (`.accurate`, `["zh-Hans", "zh-Hant", "en-US", "ja-JP"]`), map Vision bounding boxes to exact global AX screen coordinates, and release `CGImage` immediately.
+  - **SoM Fusion (`PerceptionCompiler`)**: Deduplicate and fuse safe AX controls with Vision OCR lines into a compact coordinate-free **Set-of-Mark (SoM) manifest** (e.g. `[1] btn "发送" | [2] text "张三"`) while maintaining a local `id -> exact AX coordinate` map (`SoMElementMap`).
+  - **Element-ID Actions & On-Demand Vision**: The model outputs element IDs (`clickElement(id)`) instead of guessing pixel coordinates. Low-res JPEG screenshots (`<=1024px`, JPEG 70%) are captured and sent **only** when the model explicitly calls `look(roi?)`.
+  - **Local Closed-Loop Execution (`ActionExecutor`)**:
+    - Default safety mode is **`execute`** (executes directly; gates only destructive/payment high-risk actions for confirmation; `guideOnly` remains available as an optional mode).
+    - Supports `openApp(nameOrBundleId)` (with built-in zh/en alias mapping via `NSWorkspace`), `openURL(url)`, `clickElement(id)`, `shortcut`, `typeText`, `hotkey`, `scrollUntilText`, and `look(roi?)`.
+    - `shortcut(.find)` (`⌘F`) search-first priority is retained for finding contacts/content.
+    - `scrollUntilText(predicate, maxSteps)` runs a 100% local closed loop (scroll 1 page -> settle wait -> local Vision OCR fuzzy match -> stop immediately on hit or unchanged frame hash, returning the matched SoM ID with **0 extra LLM calls**).
+- **Single TCC Permission Gate (`PermissionGate`) & Zero Apple STT Leakage**: All TCC queries and prompts MUST go through the single `PermissionGate` latch (preventing concurrent system popups, guiding strictly `Microphone -> Accessibility -> Screen Recording`, promoting AeroClick's own guidance window to `.regular` before prompting and restoring `.accessory` on close, persisting pending post-restart rechecks in `UserDefaults`, and wrapping callback APIs like `AVCaptureDevice.requestAccess` / `SFSpeechRecognizer.requestAuthorization` in `nonisolated` static methods). Under the default `.cloudFirst` STT path, `SFSpeechRecognizer` MUST NEVER be referenced, probed, or instantiated.
+- **Unified Logging, Signing Change Detection & One-Page Diagnostics**: Use `AeroLogger` (`subsystem: "com.local.aeroclick"`, strictly 4 categories: `trigger`, `audio`, `perception`, `tcc`; no `OSSignposter` in P1), strong-typed `AeroErrorCode`, `CodeSigningInspector` + `SigningIdentityTracker` (`SIGNING_IDENTITY_CHANGED` detection via `SecCodeCopySigningInformation`), and the streamlined one-page Status & Diagnostics view (`ControlPanelWindowController`, wired to `aeroclick://panel` & `aeroclick://diag/*`) featuring `CGGetEventTapList` inspection, 3s mic test (`~/Library/Logs/AeroClick/last.wav`, strict `MIC_ZERO_SAMPLES` vs `MIC_SIGNAL_TOO_LOW < -50 dBFS`), non-black screenshot verification, text dry-run, and one-click redacted report export.
+- **Screen Non-Black Validation & Safe Mode**: Screen capture MUST use `SCScreenshotManager.captureImage` exclusively (zero `CGWindowListCreateImage`). Every captured frame runs `ScreenFrameValidator` pixel sampling to block all-black/all-transparent frames (`SCREEN_CAPTURE_BLACK_FRAME`). Any perception/capture/TCC failure automatically engages **Safe Mode** (`SAFE_MODE_ACTIVE`), hard-blocking all automated click/keyboard input in `ActionExecutor`.
+- **M3 Silent Voice Direct-Control Pipeline (`SilentCommandPipeline`)**:
+  - **Interruptibility**: Cancel stale in-flight turns natively via Swift structured concurrency (`Task.cancel()` via `ActiveTurnRunner`); do NOT maintain manual `generation_id` plumbing.
+  - **Minimal Listen-Only Voice Input**: `AudioRecorder` verifies `.authorized` + active input route on demand -> Push-to-Talk press starts 16kHz mono PCM WAV capture -> release stops immediately, validates via `AudioSampleAnalyzer` (`MIC_ZERO_SAMPLES` / `MIC_SIGNAL_TOO_LOW`), and frees buffers. `STTProvider` is strictly cloud-first under `.cloudFirst` (OpenAI-compatible `/audio/transcriptions` / Groq Whisper, default `voice.sttLanguage = "zh"`, configurable and omitted when `"auto"` or empty) with zero `SFSpeechRecognizer` invocation unless `.appleNative` is explicitly configured.
+  - **Pure-Action AI Routing (`AIProvider`)**: Supports `OpenAICompatibleProvider` (DeepSeek/OpenAI/relays), `GeminiProvider`, and `CLIBridgeProvider`. Static System Prompt stays byte-stable at the prefix, strictly forbidding conversational/explanation text and requiring a pure JSON action array.
+- **M4 Dual-Brain Isolation & 0-Token Recipe Cache**:
+  - **Fast vs Slow Dual Brain**: Background coding CLIs (`Claude Code`, `Gemini CLI`, `Codex`) operate as async Slow Brain workers (`SlowBrainWorker`).
+  - **Local Recipe Cache (`RecipeCache`)**: Keyed by normalized `BundleID + Intent`, replaying cached action macros verified locally by Vision OCR for **0-token** repeat execution.
 
 ## 4. Development & Verification Discipline
-- Keep third-party dependencies minimal (prefer Apple system frameworks: AppKit, SwiftUI, ApplicationServices, ScreenCaptureKit, AVFoundation, Speech, Accelerate, CryptoKit).
-- Follow TDD for pure logic modules (`CoordinateMapper`, `AppConfig`, `AssistantState`, AX tree compressor, dHash, JSON action parser, router).
+- Keep third-party dependencies at zero (Apple system frameworks: AppKit, SwiftUI, ApplicationServices, ScreenCaptureKit, Vision, AVFoundation, Speech, Accelerate, CryptoKit, Carbon).
+- Follow TDD for pure logic modules (`CoordinateMapper`, `AppConfig`, `AssistantState`, `AXTreeExtractor`, `VisionOCR`, `PerceptionCompiler`, `ActionExecutor`, `StreamingProtocols`, `LocalFastPath`, `AIProvider`, `SilentCommandPipeline`).
 - Before claiming any milestone done, run and verify fresh output of:
   1. `swift test`
   2. `swift build`
-  3. `./scripts/run_app.sh --build-only` (and `codesign --verify --deep --strict dist/AeroClick.app`)
+  3. `./scripts/build_app.sh` (verifying unique SHA-1 signing, `codesign --verify --deep --strict ~/Applications/AeroClick.app`, `codesign -dr - ~/Applications/AeroClick.app` contains no `cdhash`, and `codesign -d --entitlements :- ~/Applications/AeroClick.app` includes `com.apple.security.device.audio-input`)

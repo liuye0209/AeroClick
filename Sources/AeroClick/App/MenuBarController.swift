@@ -8,8 +8,14 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private static let logger = Logger(subsystem: "com.local.aeroclick", category: "MenuBar")
     private let statusItem: NSStatusItem
     private let overlayController: OverlayPanelController
+    private let hudFeedback: any SilentHUDFeedback
+    private let triggerDisplay: String
     private var stateMachine: AssistantStateMachine
     private var config: AppConfig
+    private var inspectTask: Task<Void, Never>?
+    public var onOpenControlPanel: (@MainActor () -> Void)?
+    public var onListenRequested: (@MainActor () -> Void)?
+    public var onSafetyModeChanged: (@MainActor (ExecutionSafetyMode) -> Void)?
 
     private let menu = NSMenu()
     private let statusHeaderItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -23,10 +29,14 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     public init(
         overlayController: OverlayPanelController,
+        hudFeedback: (any SilentHUDFeedback)? = nil,
+        triggerDisplay: String = "右 ⌥",
         config: AppConfig,
         stateMachine: AssistantStateMachine = AssistantStateMachine()
     ) {
         self.overlayController = overlayController
+        self.hudFeedback = hudFeedback ?? overlayController
+        self.triggerDisplay = triggerDisplay
         self.config = config
         self.stateMachine = stateMachine
         self.stateMachine.setSafetyMode(config.interactionMode)
@@ -39,12 +49,21 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func configureStatusButton() {
+        statusItem.isVisible = true
+        statusItem.autosaveName = "AeroClickStatusItem"
         guard let button = statusItem.button else { return }
-        let symbolName = "cursorarrow.motionlines"
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "AeroClick")
-        image?.isTemplate = true
-        button.image = image
-        button.toolTip = "AeroClick — Desktop AI Assistant"
+        let candidateSymbols = ["cursorarrow.motionlines", "cursorarrow.rays", "sparkles"]
+        let image = candidateSymbols.compactMap {
+            NSImage(systemSymbolName: $0, accessibilityDescription: "AeroClick")
+        }.first
+        if let image {
+            image.isTemplate = true
+            button.image = image
+            button.title = ""
+        } else {
+            button.title = "AC"
+        }
+        button.toolTip = "AeroClick — 静默语音直控 (按住 \(triggerDisplay))"
     }
 
     private func buildMenu() {
@@ -54,6 +73,16 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         memoryItem.isEnabled = false
         menu.addItem(statusHeaderItem)
         menu.addItem(memoryItem)
+
+        let pttItem = NSMenuItem(title: "开始语音聆听 (按住 \(triggerDisplay))", action: #selector(startVoiceListening), keyEquivalent: "")
+        pttItem.target = self
+        menu.addItem(pttItem)
+        menu.addItem(.separator())
+
+        let panelItem = NSMenuItem(title: "打开控制面板 (AeroClick Panel)", action: #selector(openControlPanel), keyEquivalent: "p")
+        panelItem.keyEquivalentModifierMask = [.command]
+        panelItem.target = self
+        menu.addItem(panelItem)
         menu.addItem(.separator())
 
         safetyModeItem.target = self
@@ -62,7 +91,13 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         annotationModeItem.target = self
         menu.addItem(annotationModeItem)
 
-        let demoItem = NSMenuItem(title: "Demo Overlay Animation", action: #selector(runDemoOverlay), keyEquivalent: "d")
+        let inspectTreeItem = NSMenuItem(title: "Inspect Active Window (⌥⌘I)", action: #selector(inspectUITree), keyEquivalent: "i")
+        inspectTreeItem.keyEquivalentModifierMask = [.option, .command]
+        inspectTreeItem.target = self
+        menu.addItem(inspectTreeItem)
+
+        let demoItem = NSMenuItem(title: "Demo Overlay Animation (⌥⌘D)", action: #selector(runDemoOverlay), keyEquivalent: "d")
+        demoItem.keyEquivalentModifierMask = [.option, .command]
         demoItem.target = self
         menu.addItem(demoItem)
 
@@ -101,7 +136,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func refreshMenuState() {
-        let modeLabel = stateMachine.safetyMode == .guideOnly ? "Guide Only" : "Authorized Execute"
+        let modeLabel = stateMachine.safetyMode == .guideOnly ? "Guide Only" : "Execute"
         statusHeaderItem.title = "AeroClick · \(stateMachine.phase.rawValue.capitalized) (\(modeLabel))"
 
         if let rssMB = Self.currentResidentMemoryMB() {
@@ -111,7 +146,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         }
 
         safetyModeItem.title = stateMachine.safetyMode == .guideOnly
-            ? "Switch to Authorized Execute Mode"
+            ? "Switch to Execute Mode"
             : "Switch to Guide Only Mode"
 
         annotationModeItem.title = stateMachine.overlayMode == .passthrough
@@ -127,6 +162,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func toggleSafetyMode() {
         stateMachine.toggleSafetyMode()
         config.interactionMode = stateMachine.safetyMode
+        onSafetyModeChanged?(stateMachine.safetyMode)
         do {
             try AppConfigStore.save(config)
         } catch {
@@ -141,8 +177,99 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         refreshMenuState()
     }
 
-    @objc private func runDemoOverlay() {
+    public func triggerDemoOverlay() {
         overlayController.playDemo()
+    }
+
+    public func triggerSmartInspect() {
+        inspectUITree()
+    }
+
+    @objc private func inspectUITree() {
+        inspectTask?.cancel()
+        overlayController.syncToActiveScreen()
+        let display = overlayController.currentDisplayBounds
+        let permissions = PermissionGate.shared.currentSnapshot()
+        let permissionDecision = PermissionGate.evaluateInspectPermissions(
+            permissions,
+            needsScreenRecording: true
+        )
+        switch permissionDecision {
+        case let .missingBoth(message):
+            overlayController.clearAll()
+            hudFeedback.showStatus(message, durationSeconds: 3.5)
+            // Single-latch: request only Accessibility first (never concurrent popups)
+            Task { @MainActor in
+                _ = await PermissionGate.shared.request(.accessibility, openSettingsAfterPrompt: true)
+            }
+            AeroLogger.tcc.warning("Inspect skipped: missing Accessibility and Screen Recording permissions")
+            return
+        case let .missingAccessibility(message):
+            overlayController.clearAll()
+            hudFeedback.showStatus(message, durationSeconds: 3.5)
+            Task { @MainActor in
+                _ = await PermissionGate.shared.request(.accessibility, openSettingsAfterPrompt: true)
+            }
+            AeroLogger.tcc.warning("Inspect skipped: missing Accessibility permission")
+            return
+        case let .missingScreenRecording(message):
+            overlayController.clearAll()
+            hudFeedback.showStatus(message, durationSeconds: 3.5)
+            Task { @MainActor in
+                _ = await PermissionGate.shared.request(.screenRecording, openSettingsAfterPrompt: true)
+            }
+            AeroLogger.tcc.warning("Inspect skipped: missing Screen Recording permission")
+            return
+        case .allowed:
+            break
+        }
+
+        let excludedID = overlayController.windowID
+        inspectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let compiled = await PerceptionCompiler.compileActiveWindow(
+                excludingWindowID: excludedID,
+                display: display,
+                includeOCR: true
+            )
+            guard !Task.isCancelled else { return }
+
+            let windowSuffix = compiled.windowTitle.map { " — \($0)" } ?? ""
+            let ocrMs = Int(compiled.ocrElapsedMilliseconds.rounded())
+            let axTag = compiled.axTimedOutOrUnavailable ? "AX 超时/无" : "AX \(compiled.axNodeCount)"
+            let header = "# \(compiled.appName)\(windowSuffix) | SoM \(compiled.fusedElementCount) nodes (\(axTag) + OCR \(compiled.ocrLineCount)) | OCR \(ocrMs)ms"
+            let payload = compiled.manifest.isEmpty ? header : "\(header)\n\(compiled.manifest)"
+
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(payload, forType: .string)
+
+            Self.logger.info("\(header, privacy: .public)")
+
+            self.overlayController.clearAll()
+            for element in compiled.elementMap.elements.prefix(40) {
+                let mappedRect = CoordinateMapper.normalizedRectToOverlayLocal(element.normalizedFrame, on: display)
+                let localRect: CGRect
+                if mappedRect.width >= 4 && mappedRect.height >= 4 {
+                    localRect = mappedRect
+                } else {
+                    let center = CoordinateMapper.normalizedToOverlayLocal(element.normalizedCenter, on: display)
+                    localRect = CGRect(x: center.x - 14, y: center.y - 14, width: 28, height: 28)
+                }
+                self.overlayController.state.showBox(localRect, label: "[\(element.id)] \(element.kind.rawValue)")
+            }
+
+            let hudText = "SoM: \(compiled.fusedElementCount) 节点 (\(axTag)+OCR \(compiled.ocrLineCount)) · \(ocrMs)ms"
+            self.overlayController.showTransientHUD(
+                hudText,
+                durationSeconds: 1.5,
+                clearAllOnDismiss: true
+            )
+        }
+    }
+
+    @objc private func runDemoOverlay() {
+        triggerDemoOverlay()
     }
 
     @objc private func clearOverlay() {
@@ -150,18 +277,33 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openAccessibilitySettings() {
-        PermissionManager.promptAccessibility()
-        PermissionManager.openSystemSettings(for: .accessibility)
+        Task { @MainActor in
+            _ = await PermissionGate.shared.request(.accessibility, openSettingsAfterPrompt: true)
+        }
     }
 
     @objc private func openScreenRecordingSettings() {
-        PermissionManager.promptScreenRecording()
-        PermissionManager.openSystemSettings(for: .screenRecording)
+        Task { @MainActor in
+            _ = await PermissionGate.shared.request(.screenRecording, openSettingsAfterPrompt: true)
+        }
     }
 
     @objc private func openMicrophoneSettings() {
-        PermissionManager.promptMicrophone()
-        PermissionManager.openSystemSettings(for: .microphone)
+        Task { @MainActor in
+            _ = await PermissionGate.shared.request(.microphone, openSettingsAfterPrompt: true)
+        }
+    }
+
+    @objc private func startVoiceListening() {
+        onListenRequested?()
+    }
+
+    @objc private func openControlPanel() {
+        onOpenControlPanel?()
+    }
+
+    public func triggerOpenConfigFolder() {
+        openConfigFolder()
     }
 
     @objc private func openConfigFolder() {

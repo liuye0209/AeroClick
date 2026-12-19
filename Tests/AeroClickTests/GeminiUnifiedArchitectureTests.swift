@@ -1,0 +1,475 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import AeroClick
+
+private actor ScriptedHTTPTransport: HTTPDataTransport {
+    enum Step: Sendable {
+        case response(statusCode: Int, body: String)
+        case error(any Error)
+    }
+
+    private var steps: [Step]
+    private(set) var capturedRequests: [URLRequest] = []
+
+    init(steps: [Step]) {
+        self.steps = steps
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        capturedRequests.append(request)
+        let step = steps.isEmpty ? .response(statusCode: 200, body: "{}") : steps.removeFirst()
+        switch step {
+        case let .error(error):
+            throw error
+        case let .response(statusCode, body):
+            let response = HTTPURLResponse(
+                url: request.url ?? URL(string: "https://generativelanguage.googleapis.com")!,
+                statusCode: statusCode,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (Data(body.utf8), response)
+        }
+    }
+}
+
+@Suite("Unified Gemini STT & Architecture")
+struct GeminiUnifiedArchitectureTests {
+    private let sampleWAV = WAVEncoder.encodePCM16Mono(
+        pcmData: Data(repeating: 0x06, count: 640),
+        sampleRate: 16_000
+    )
+
+    private let samplePerception = CompiledPerception(
+        appName: "Safari",
+        bundleIdentifier: "com.apple.Safari",
+        windowTitle: "Start Page",
+        windowAXFrame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+        elementMap: .empty,
+        manifest: "[1] btn \"搜索\"",
+        estimatedTokens: 10,
+        axNodeCount: 1,
+        ocrLineCount: 0,
+        fusedElementCount: 1,
+        ocrElapsedMilliseconds: 5,
+        axTimedOutOrUnavailable: false
+    )
+
+    @Test("AppConfig.default unifies planning, vision, and cloud STT on Gemini with single GEMINI_API_KEY")
+    func defaultConfigIsUnifiedGemini() {
+        let config = AppConfig.default
+        #expect(config.activeProvider == .gemini)
+        #expect(config.routing.visionProvider == .gemini)
+        #expect(config.providers.gemini.baseURL == "https://generativelanguage.googleapis.com/v1beta")
+        #expect(config.providers.gemini.model == "gemini-4-hydrogen")
+        #expect(config.providers.gemini.apiKeyEnv == "GEMINI_API_KEY")
+
+        #expect(config.voice.sttStrategy == .cloudFirst)
+        #expect(config.voice.sttEndpointURL == "https://generativelanguage.googleapis.com/v1beta")
+        #expect(config.voice.sttModel == "gemini-transcribe-1")
+        #expect(config.voice.sttLanguage == "zh")
+        #expect(config.voice.sttAPIKeyEnv == "GEMINI_API_KEY")
+        #expect(config.voice.sttAPIKey == nil)
+    }
+
+    @Test("GeminiTranscribeSTTProvider builds generateContent JSON with x-goog-api-key header, inlineData, and SMART languageCodes")
+    func geminiSTTRequestBuildingAndResponseParsing() async throws {
+        let responseJSON = """
+        {
+          "candidates": [
+            {
+              "content": {
+                "parts": [
+                  {
+                    "text": "打开 Safari。",
+                    "audioTranscription": {
+                      "text": "打开 Safari。"
+                    }
+                  }
+                ],
+                "role": "model"
+              },
+              "finishReason": "STOP"
+            }
+          ]
+        }
+        """
+        let transport = ScriptedHTTPTransport(steps: [.response(statusCode: 200, body: responseJSON)])
+        let provider = GeminiTranscribeSTTProvider(
+            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
+            model: "gemini-transcribe-1",
+            apiKey: "  fake-gemini-key  ",
+            language: "zh",
+            retryDelayNanoseconds: 0,
+            transport: transport
+        )
+
+        let result = try await provider.transcribe(wavData: sampleWAV)
+        #expect(result.text == "打开 Safari。")
+        #expect(result.provider == .cloudGemini)
+
+        let requests = await transport.capturedRequests
+        #expect(requests.count == 1)
+        let req = try #require(requests.first)
+        #expect(req.httpMethod == "POST")
+        #expect(req.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent")
+        #expect(req.url?.query == nil)
+        #expect(req.value(forHTTPHeaderField: "x-goog-api-key") == "fake-gemini-key")
+        #expect(req.value(forHTTPHeaderField: "Content-Type") == "application/json")
+
+        let bodyData = try #require(req.httpBody)
+        let json = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        let contents = try #require(json["contents"] as? [[String: Any]])
+        let parts = try #require(contents.first?["parts"] as? [[String: Any]])
+        let inlineData = try #require(parts.first?["inlineData"] as? [String: Any])
+        #expect(inlineData["mimeType"] as? String == "audio/wav")
+        #expect(inlineData["data"] as? String == sampleWAV.base64EncodedString())
+
+        let genConfig = try #require(json["generationConfig"] as? [String: Any])
+        let audioConfig = try #require(genConfig["audioTranscriptionConfig"] as? [String: Any])
+        #expect(audioConfig["mode"] as? String == "SMART")
+        #expect(audioConfig["languageCodes"] as? [String] == ["cmn-Hans-CN", "en-US"])
+    }
+
+    @Test("GeminiTranscribeSTTProvider omits languageCodes when sttLanguage is auto or empty, and accepts full :generateContent URL")
+    func geminiSTTAutoLanguageAndFullEndpointURL() async throws {
+        let responseJSON = #"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"Open GitHub"}}]}}]}"#
+        let transport = ScriptedHTTPTransport(steps: [.response(statusCode: 200, body: responseJSON)])
+        let fullURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent")!
+
+        let provider = GeminiTranscribeSTTProvider(
+            endpointURL: fullURL,
+            model: "gemini-transcribe-1",
+            apiKey: "fake-gemini-key",
+            language: "auto",
+            retryDelayNanoseconds: 0,
+            transport: transport
+        )
+
+        let result = try await provider.transcribe(wavData: sampleWAV)
+        #expect(result.text == "Open GitHub")
+
+        let req = try #require((await transport.capturedRequests).first)
+        #expect(req.url?.absoluteString == fullURL.absoluteString)
+        let bodyData = try #require(req.httpBody)
+        let json = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        let genConfig = try #require(json["generationConfig"] as? [String: Any])
+        let audioConfig = try #require(genConfig["audioTranscriptionConfig"] as? [String: Any])
+        #expect(audioConfig["mode"] as? String == "SMART")
+        #expect(audioConfig["languageCodes"] == nil)
+    }
+
+    @Test("GeminiTranscribeSTTProvider cleans noise, throws emptyTranscript/emptyAudio/missingAPIKey, and classifies retries")
+    func geminiSTTErrorsAndRetryPolicy() async throws {
+        // 1. Empty audio rejected before transport
+        let emptyTransport = ScriptedHTTPTransport(steps: [])
+        let emptyProvider = GeminiTranscribeSTTProvider(
+            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
+            model: "gemini-transcribe-1",
+            apiKey: "fake-key",
+            retryDelayNanoseconds: 0,
+            transport: emptyTransport
+        )
+        await #expect(throws: STTError.emptyAudio) {
+            _ = try await emptyProvider.transcribe(wavData: Data(repeating: 0, count: 44))
+        }
+        #expect(await emptyTransport.capturedRequests.isEmpty)
+
+        // 2. Missing key rejected before transport
+        let noKeyProvider = GeminiTranscribeSTTProvider(
+            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
+            model: "gemini-transcribe-1",
+            apiKey: "   ",
+            retryDelayNanoseconds: 0,
+            transport: emptyTransport
+        )
+        await #expect(throws: STTError.missingAPIKey(envVar: "GEMINI_API_KEY")) {
+            _ = try await noKeyProvider.transcribe(wavData: sampleWAV)
+        }
+        #expect(await emptyTransport.capturedRequests.isEmpty)
+
+        // 3. Noise-only transcript throws emptyTranscript with 0 retries
+        let noiseTransport = ScriptedHTTPTransport(steps: [
+            .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"[BLANK_AUDIO] ♪"}]}}]}"#),
+        ])
+        let noiseProvider = GeminiTranscribeSTTProvider(
+            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
+            model: "gemini-transcribe-1",
+            apiKey: "fake-key",
+            retryDelayNanoseconds: 0,
+            transport: noiseTransport
+        )
+        await #expect(throws: STTError.emptyTranscript) {
+            _ = try await noiseProvider.transcribe(wavData: sampleWAV)
+        }
+        #expect((await noiseTransport.capturedRequests).count == 1)
+
+        // 4. 429 retries once and succeeds on second attempt
+        let retry429Transport = ScriptedHTTPTransport(steps: [
+            .response(statusCode: 429, body: #"{"error":{"message":"rate limited"}}"#),
+            .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"打开微信"}]}}]}"#),
+        ])
+        let retry429Provider = GeminiTranscribeSTTProvider(
+            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
+            model: "gemini-transcribe-1",
+            apiKey: "fake-key",
+            retryDelayNanoseconds: 0,
+            transport: retry429Transport
+        )
+        let recovered = try await retry429Provider.transcribe(wavData: sampleWAV)
+        #expect(recovered.text == "打开微信")
+        #expect((await retry429Transport.capturedRequests).count == 2)
+
+        // 5. 503 retries once and fails after max retries
+        let retry503Transport = ScriptedHTTPTransport(steps: [
+            .response(statusCode: 503, body: #"{"error":"unavailable"}"#),
+            .response(statusCode: 503, body: #"{"error":"still unavailable"}"#),
+        ])
+        let retry503Provider = GeminiTranscribeSTTProvider(
+            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
+            model: "gemini-transcribe-1",
+            apiKey: "fake-key",
+            retryDelayNanoseconds: 0,
+            transport: retry503Transport
+        )
+        await #expect(throws: STTError.self) {
+            _ = try await retry503Provider.transcribe(wavData: sampleWAV)
+        }
+        #expect((await retry503Transport.capturedRequests).count == 2)
+
+        // 6. 400/401/403 fail immediately (0 retries) and redact echoed Gemini key
+        for status in [400, 401, 403] {
+            let authTransport = ScriptedHTTPTransport(steps: [
+                .response(statusCode: status, body: #"{"error":"bad key AIzaSyDummySecretValue123456"}"#),
+            ])
+            let authProvider = GeminiTranscribeSTTProvider(
+                endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
+                model: "gemini-transcribe-1",
+                apiKey: "fake-key",
+                retryDelayNanoseconds: 0,
+                transport: authTransport
+            )
+            do {
+                _ = try await authProvider.transcribe(wavData: sampleWAV)
+                Issue.record("Expected HTTP \(status) error")
+            } catch let STTError.httpError(code, message) {
+                #expect(code == status)
+                #expect(!message.contains("AIzaSyDummySecretValue123456"))
+                #expect(message.contains("[REDACTED]"))
+            }
+            #expect((await authTransport.capturedRequests).count == 1)
+        }
+
+        // 7. Non-cancelled network error retries once; cancelled error fails immediately
+        let netRetryTransport = ScriptedHTTPTransport(steps: [
+            .error(URLError(.timedOut)),
+            .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"向下滚动"}]}}]}"#),
+        ])
+        let netRetryProvider = GeminiTranscribeSTTProvider(
+            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
+            model: "gemini-transcribe-1",
+            apiKey: "fake-key",
+            retryDelayNanoseconds: 0,
+            transport: netRetryTransport
+        )
+        let netRecovered = try await netRetryProvider.transcribe(wavData: sampleWAV)
+        #expect(netRecovered.text == "向下滚动")
+        #expect((await netRetryTransport.capturedRequests).count == 2)
+
+        let cancelledTransport = ScriptedHTTPTransport(steps: [
+            .error(URLError(.cancelled)),
+        ])
+        let cancelledProvider = GeminiTranscribeSTTProvider(
+            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
+            model: "gemini-transcribe-1",
+            apiKey: "fake-key",
+            retryDelayNanoseconds: 0,
+            transport: cancelledTransport
+        )
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelledProvider.transcribe(wavData: sampleWAV)
+        }
+        #expect((await cancelledTransport.capturedRequests).count == 1)
+    }
+
+    @Test("Single GEMINI_API_KEY in InMemorySecretStore powers STT, text planning, and vision planning")
+    func singleGeminiKeyDrivesFullStackViaSecretStore() async throws {
+        let store = InMemorySecretStore(["GEMINI_API_KEY": "kc-unified-gemini-key"])
+        let config = AppConfig.default
+
+        // 1. STT via HybridSTTProvider
+        let sttTransport = ScriptedHTTPTransport(steps: [
+            .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"点击搜索"}]}}]}"#),
+        ])
+        let hybridSTT = HybridSTTProvider(
+            config: config.voice,
+            environment: [:],
+            secretStore: store,
+            transport: sttTransport,
+            cloudRetryDelayNanoseconds: 0
+        )
+        let sttResult = try await hybridSTT.transcribe(wavData: sampleWAV)
+        #expect(sttResult.text == "点击搜索")
+        #expect(sttResult.provider == .cloudGemini)
+        let sttReq = try #require((await sttTransport.capturedRequests).first)
+        #expect(sttReq.value(forHTTPHeaderField: "x-goog-api-key") == "kc-unified-gemini-key")
+        #expect(sttReq.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent")
+
+        // 2. Text planning + Vision planning via ConfiguredAIProviderRouter
+        let aiTransport = ScriptedHTTPTransport(steps: [
+            .response(
+                statusCode: 200,
+                body: #"{"candidates":[{"content":{"parts":[{"text":"internal thought","thought":true},{"text":"[{\"action\":\"clickElement\",\"id\":1}]"}]}}]}"#
+            ),
+            .response(
+                statusCode: 200,
+                body: #"{"candidates":[{"content":{"parts":[{"text":"[{\"action\":\"openApp\",\"target\":\"Safari\"}]"}]}}]}"#
+            ),
+        ])
+        let router = ConfiguredAIProviderRouter(
+            config: config,
+            environment: [:],
+            secretStore: store,
+            transport: aiTransport
+        )
+        let textActions = try await router.planActions(
+            userCommand: "点击搜索",
+            perception: samplePerception,
+            optionalVisionJPEG: nil
+        )
+        #expect(textActions == [.clickElement(id: 1)])
+
+        let visionActions = try await router.planActions(
+            userCommand: "打开 Safari",
+            perception: samplePerception,
+            optionalVisionJPEG: Data([0xFF, 0xD8, 0xFF])
+        )
+        #expect(visionActions == [.openApp(nameOrBundleId: "Safari")])
+
+        let aiRequests = await aiTransport.capturedRequests
+        #expect(aiRequests.count == 2)
+        for req in aiRequests {
+            #expect(req.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent")
+            #expect(req.value(forHTTPHeaderField: "x-goog-api-key") == "kc-unified-gemini-key")
+            #expect(req.url?.query == nil)
+        }
+        let visionBody = String(decoding: aiRequests[1].httpBody ?? Data(), as: UTF8.self)
+        #expect(visionBody.contains("image/jpeg"))
+    }
+
+    @Test("Legacy /audio/transcriptions config remains backward-compatible with CloudWhisperSTTProvider")
+    func legacyWhisperEndpointStillRoutesToCloudWhisper() async throws {
+        var legacyVoice = AppConfig.default.voice
+        legacyVoice.sttEndpointURL = "https://api.groq.com/openai/v1/audio/transcriptions"
+        legacyVoice.sttModel = "whisper-large-v3-turbo"
+        legacyVoice.sttAPIKeyEnv = "GROQ_API_KEY"
+
+        let transport = ScriptedHTTPTransport(steps: [
+            .response(statusCode: 200, body: #"{"text":"打开备忘录"}"#),
+        ])
+        let hybrid = HybridSTTProvider(
+            config: legacyVoice,
+            environment: ["GROQ_API_KEY": "legacy-groq-key"],
+            secretStore: InMemorySecretStore(),
+            transport: transport,
+            cloudRetryDelayNanoseconds: 0
+        )
+
+        let result = try await hybrid.transcribe(wavData: sampleWAV)
+        #expect(result.text == "打开备忘录")
+        #expect(result.provider == .cloudOpenAICompatible)
+        let req = try #require((await transport.capturedRequests).first)
+        #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer legacy-groq-key")
+    }
+
+    @Test("GeminiProvider enforces thinkingLevel=LOW, maxOutputTokens=2048, and forbids unsupported params for gemini-4-hydrogen and gemini-3.8-flash")
+    func gemini4And38LowLatencyThinkingConfigGuardrails() async throws {
+        let okResponse = #"{"candidates":[{"content":{"parts":[{"text":"reasoning...","thought":true},{"text":"[{\"action\":\"clickElement\",\"id\":1}]"}]}}]}"#
+
+        // 1. gemini-4-hydrogen: thinkingLevel=LOW, maxOutputTokens=2048, omit temperature/topP/topK & forbidden params
+        let g4Transport = ScriptedHTTPTransport(steps: [.response(statusCode: 200, body: okResponse)])
+        let g4Provider = GeminiProvider(
+            config: ProviderEndpointConfig(
+                baseURL: "https://generativelanguage.googleapis.com/v1beta",
+                model: "gemini-4-hydrogen",
+                apiKeyEnv: "GEMINI_API_KEY"
+            ),
+            apiKey: "fake-g4-key",
+            transport: g4Transport
+        )
+        let g4Actions = try await g4Provider.planActions(
+            userCommand: "点击搜索",
+            perception: samplePerception,
+            optionalVisionJPEG: nil
+        )
+        #expect(g4Actions == [.clickElement(id: 1)])
+
+        let g4Req = try #require((await g4Transport.capturedRequests).first)
+        let g4BodyData = try #require(g4Req.httpBody)
+        let g4JSON = try #require(try JSONSerialization.jsonObject(with: g4BodyData) as? [String: Any])
+        let g4Gen = try #require(g4JSON["generationConfig"] as? [String: Any])
+        let g4Thinking = try #require(g4Gen["thinkingConfig"] as? [String: Any])
+        #expect(g4Thinking["thinkingLevel"] as? String == "LOW")
+        #expect(g4Thinking["thinkingBudget"] == nil)
+        #expect(g4Gen["maxOutputTokens"] as? Int == 2048)
+        #expect(g4Gen["responseMimeType"] as? String == "application/json")
+        #expect(g4Gen["temperature"] == nil)
+        #expect(g4Gen["topP"] == nil)
+        #expect(g4Gen["topK"] == nil)
+        #expect(g4Gen["frequencyPenalty"] == nil)
+        #expect(g4Gen["presencePenalty"] == nil)
+        #expect(g4Gen["candidateCount"] == nil)
+
+        // 2. gemini-3.8-flash fallback: thinkingLevel=LOW, maxOutputTokens=2048, no forbidden params
+        let g38Transport = ScriptedHTTPTransport(steps: [.response(statusCode: 200, body: okResponse)])
+        let g38Provider = GeminiProvider(
+            config: ProviderEndpointConfig(
+                baseURL: "https://generativelanguage.googleapis.com/v1beta",
+                model: "gemini-3.8-flash",
+                apiKeyEnv: "GEMINI_API_KEY"
+            ),
+            apiKey: "fake-g38-key",
+            transport: g38Transport
+        )
+        let g38Actions = try await g38Provider.planActions(
+            userCommand: "点击搜索",
+            perception: samplePerception,
+            optionalVisionJPEG: nil
+        )
+        #expect(g38Actions == [.clickElement(id: 1)])
+
+        let g38Req = try #require((await g38Transport.capturedRequests).first)
+        let g38BodyData = try #require(g38Req.httpBody)
+        let g38JSON = try #require(try JSONSerialization.jsonObject(with: g38BodyData) as? [String: Any])
+        let g38Gen = try #require(g38JSON["generationConfig"] as? [String: Any])
+        let g38Thinking = try #require(g38Gen["thinkingConfig"] as? [String: Any])
+        #expect(g38Thinking["thinkingLevel"] as? String == "LOW")
+        #expect(g38Thinking["thinkingBudget"] == nil)
+        #expect(g38Gen["maxOutputTokens"] as? Int == 2048)
+        #expect(g38Gen["frequencyPenalty"] == nil)
+        #expect(g38Gen["presencePenalty"] == nil)
+        #expect(g38Gen["candidateCount"] == nil)
+
+        // 3. Failure path: thought-only response throws AIProviderError.emptyResponse
+        let thoughtOnlyTransport = ScriptedHTTPTransport(steps: [
+            .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"only thought","thought":true}]}}]}"#),
+        ])
+        let thoughtOnlyProvider = GeminiProvider(
+            config: ProviderEndpointConfig(
+                baseURL: "https://generativelanguage.googleapis.com/v1beta",
+                model: "gemini-4-hydrogen",
+                apiKeyEnv: "GEMINI_API_KEY"
+            ),
+            apiKey: "fake-g4-key",
+            transport: thoughtOnlyTransport
+        )
+        await #expect(throws: AIProviderError.emptyResponse) {
+            _ = try await thoughtOnlyProvider.planActions(
+                userCommand: "点击搜索",
+                perception: samplePerception,
+                optionalVisionJPEG: nil
+            )
+        }
+    }
+}
