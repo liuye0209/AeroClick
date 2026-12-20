@@ -606,6 +606,12 @@ public struct CGEventInputDriver: SystemInputDriver {
     }
 }
 
+/// Shared only by the steps and confirmations of a single local plan.
+@MainActor
+final class ExecutionProgress {
+    var hasSideEffects = false
+}
+
 /// Safe batch executor that enforces `Guide Only` downgrade and `Authorized Execute` high-risk confirmation gating.
 @MainActor
 public final class ActionExecutor {
@@ -645,7 +651,7 @@ public final class ActionExecutor {
     }
 
     /// Lightweight local post-action verification (checks foreground app, window title, or local Vision OCR).
-    /// Zero LLM calls — caller only falls back to re-querying LLM when `passed == false`.
+    /// A mismatch after dispatch must never trigger a replay.
     public func verifyExpectations(_ expectations: [ActionExpectation]) async -> ActionVerificationResult {
         guard !expectations.isEmpty else { return .ok }
 
@@ -947,6 +953,8 @@ public final class ActionExecutor {
         elementMap: SoMElementMap = .empty
     ) -> String? {
         switch action {
+        case .appAdapter(.runShortcut):
+            return "运行快捷指令"
         case let .clickElement(id, _, highRisk):
             if highRisk {
                 return "High-risk click on element [\(id)]"
@@ -1011,6 +1019,7 @@ public final class ActionExecutor {
         on display: DisplayBounds,
         stateMachine: inout AssistantStateMachine,
         confirmFirstAction: Bool,
+        progress: ExecutionProgress = ExecutionProgress(),
         validate: @MainActor () throws -> Void
     ) async throws -> ActionBatchOutcome {
         guard !actions.isEmpty else {
@@ -1075,6 +1084,7 @@ public final class ActionExecutor {
                     action,
                     on: display,
                     safetyMode: stateMachine.safetyMode,
+                    progress: progress,
                     validate: validate,
                     expectedCursorLocation: &expectedCursorLocation
                 )
@@ -1117,17 +1127,18 @@ public final class ActionExecutor {
 
     private static func isAutomatedInputAction(_ action: AssistantAction) -> Bool {
         switch action {
-        case .clickElement, .click, .doubleClick, .clickAtPointer, .typeText, .hotkey, .shortcut, .scroll, .scrollStep, .scrollUntilText:
+        case .openApp, .openURL, .appAdapter, .clickElement, .click, .doubleClick, .clickAtPointer, .typeText, .hotkey, .shortcut, .scroll, .scrollStep, .scrollUntilText:
             return true
-        case .openApp, .openURL, .appAdapter, .look, .point, .box, .arrow, .caption, .wait:
+        case .look, .point, .box, .arrow, .caption, .wait:
             return false
         }
     }
 
     private func detectUserMouseMovement(from baseline: CGPoint?) -> Double? {
-        guard let baseline, let current = mouseLocationProvider?.currentMouseAXLocation() else {
-            return nil
-        }
+        guard let mouseLocationProvider else { return nil }
+        guard let baseline, let current = mouseLocationProvider.currentMouseAXLocation(),
+              baseline.x.isFinite, baseline.y.isFinite, current.x.isFinite, current.y.isFinite
+        else { return .infinity }
         let distance = hypot(Double(current.x - baseline.x), Double(current.y - baseline.y))
         return distance > Double(Self.userMouseInterruptThresholdPoints) ? distance : nil
     }
@@ -1170,6 +1181,7 @@ public final class ActionExecutor {
         _ action: AssistantAction,
         on display: DisplayBounds,
         safetyMode: ExecutionSafetyMode,
+        progress: ExecutionProgress,
         validate: @MainActor () throws -> Void,
         expectedCursorLocation: inout CGPoint?
     ) async throws -> StepResult {
@@ -1180,6 +1192,7 @@ public final class ActionExecutor {
                 return .downgradedResult
             }
             _ = try appLauncher.openApp(nameOrBundleId: nameOrBundleId)
+            progress.hasSideEffects = true
             return .executed
 
         case let .openURL(rawURL):
@@ -1191,6 +1204,7 @@ public final class ActionExecutor {
                 return .downgradedResult
             }
             try appLauncher.openURL(sanitized)
+            progress.hasSideEffects = true
             return .executed
 
         case let .appAdapter(command):
@@ -1198,7 +1212,16 @@ public final class ActionExecutor {
                 overlay.showCaption("AppAdapter: \(command)", anchor: defaultCaptionAnchor(on: display), on: display)
                 return .downgradedResult
             }
-            _ = try await appAdapter.execute(command)
+            do {
+                _ = try await appAdapter.execute(command)
+            } catch is AdapterNotStarted {
+                throw AdapterNotStarted()
+            } catch {
+                // A timeout or nonzero exit cannot prove the child did nothing.
+                progress.hasSideEffects = true
+                throw error
+            }
+            progress.hasSideEffects = true
             return .executed
 
         case .look:
@@ -1249,6 +1272,7 @@ public final class ActionExecutor {
                 overlay.showCaption("\(verb) [\(element.id)] \(element.label)", anchor: defaultCaptionAnchor(on: display), on: display)
                 return .downgradedResult
             }
+            progress.hasSideEffects = true
             try inputDriver.click(at: element.axCenter, button: button)
             expectedCursorLocation = element.axCenter
             return .executed
@@ -1262,6 +1286,7 @@ public final class ActionExecutor {
                 return .downgradedResult
             }
             let axPoint = CoordinateMapper.normalizedToAX(target, on: display)
+            progress.hasSideEffects = true
             try inputDriver.click(at: axPoint, button: button)
             expectedCursorLocation = axPoint
             return .executed
@@ -1274,6 +1299,7 @@ public final class ActionExecutor {
                 return .downgradedResult
             }
             let axPoint = CoordinateMapper.normalizedToAX(target, on: display)
+            progress.hasSideEffects = true
             try inputDriver.doubleClick(at: axPoint)
             expectedCursorLocation = axPoint
             return .executed
@@ -1295,8 +1321,10 @@ public final class ActionExecutor {
                 throw ActionExecutionError.eventCreationFailed("clickAtPointer")
             }
             if button == .left, clickCount >= 2 {
+                progress.hasSideEffects = true
                 try inputDriver.doubleClick(at: axPoint)
             } else {
+                progress.hasSideEffects = true
                 try inputDriver.click(at: axPoint, button: button)
             }
             expectedCursorLocation = axPoint
@@ -1307,6 +1335,7 @@ public final class ActionExecutor {
                 overlay.showCaption("Type: \(text)", anchor: defaultCaptionAnchor(on: display), on: display)
                 return .downgradedResult
             }
+            progress.hasSideEffects = true
             try inputDriver.typeText(text)
             return .executed
 
@@ -1316,6 +1345,7 @@ public final class ActionExecutor {
                 overlay.showCaption("Press \(formatted)", anchor: defaultCaptionAnchor(on: display), on: display)
                 return .downgradedResult
             }
+            progress.hasSideEffects = true
             try inputDriver.hotkey(key: key, modifiers: modifiers)
             return .executed
 
@@ -1332,6 +1362,7 @@ public final class ActionExecutor {
                 overlay.showCaption(caption, anchor: defaultCaptionAnchor(on: display), on: display)
                 return .downgradedResult
             }
+            progress.hasSideEffects = true
             try inputDriver.hotkey(key: binding.key, modifiers: binding.modifiers)
             if let query, !query.isEmpty {
                 await inputDriver.sleep(milliseconds: 80)
@@ -1355,6 +1386,7 @@ public final class ActionExecutor {
                 return .downgradedResult
             }
             let axPoint = target.map { CoordinateMapper.normalizedToAX($0, on: display) }
+            progress.hasSideEffects = true
             try inputDriver.scroll(at: axPoint, deltaX: deltaX, deltaY: deltaY)
             if let axPoint {
                 expectedCursorLocation = axPoint
@@ -1379,6 +1411,7 @@ public final class ActionExecutor {
                 display: display
             )
             let axPoint = target.map { CoordinateMapper.normalizedToAX($0, on: display) }
+            progress.hasSideEffects = true
             try inputDriver.scroll(at: axPoint, deltaX: deltaX, deltaY: deltaY)
             if let axPoint {
                 expectedCursorLocation = axPoint
@@ -1425,6 +1458,7 @@ public final class ActionExecutor {
                 if let moved = detectUserMouseMovement(from: expectedCursorLocation) {
                     return StepResult(downgraded: false, unchangedStopHash: nil, userMouseMovedDistance: moved)
                 }
+                progress.hasSideEffects = true
                 try inputDriver.scroll(at: axPoint, deltaX: deltaX, deltaY: deltaY)
                 if let axPoint {
                     expectedCursorLocation = axPoint

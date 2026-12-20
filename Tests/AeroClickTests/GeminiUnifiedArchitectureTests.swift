@@ -383,6 +383,13 @@ struct GeminiUnifiedArchitectureTests {
         #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer legacy-groq-key")
     }
 
+    @Test func heliumLowThinking() {
+        let config = GeminiProvider.buildGenerationConfig(forModel: "gemini-helium")
+        #expect((config["thinkingConfig"] as? [String: String])?["thinkingLevel"] == "LOW")
+        #expect(config["maxOutputTokens"] as? Int == 2048)
+        #expect(config["temperature"] == nil)
+    }
+
     @Test("GeminiProvider enforces thinkingLevel=LOW, maxOutputTokens=2048, and forbids unsupported params for gemini-4-hydrogen and gemini-3.8-flash")
     func gemini4And38LowLatencyThinkingConfigGuardrails() async throws {
         let okResponse = #"{"candidates":[{"content":{"parts":[{"text":"reasoning...","thought":true},{"text":"[{\"action\":\"clickElement\",\"id\":1}]"}]}}]}"#

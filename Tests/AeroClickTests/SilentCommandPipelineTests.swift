@@ -170,7 +170,7 @@ struct SilentCommandPipelineTests {
     )
 
     private func makeSamplePerception(error: AeroErrorCode? = nil, title: String = "微信",
-                                      label: String = "发送") -> CompiledPerception {
+                                      label: String = "发送", bundle: String = "com.tencent.xinWeChat") -> CompiledPerception {
         let sendBtn = SoMElement(
             id: 1,
             kind: .btn,
@@ -183,7 +183,7 @@ struct SilentCommandPipelineTests {
         )
         return CompiledPerception(
             appName: "WeChat",
-            bundleIdentifier: "com.tencent.xinWeChat",
+            bundleIdentifier: bundle,
             windowTitle: title,
             windowAXFrame: CGRect(x: 0, y: 0, width: 1000, height: 700),
             elementMap: SoMElementMap(elements: [sendBtn]),
@@ -493,6 +493,103 @@ struct SilentCommandPipelineTests {
         #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
     }
 
+    @Test(arguments: [false, true])
+    @MainActor
+    func recipeFallbackRequiresNoEffects(typed: Bool) async {
+        let cmd = "整理当前内容"
+        let recipe = CachedRecipe(key: RecipeKey(bundleIdentifier: "*", intent: cmd), steps: [
+            .action(typed ? .typeText("一") : .wait(milliseconds: 0)), .action(.openURL(url: "file:///"))
+        ])
+        let planner = PipelineMockLLM(responses: [[]])
+        let hud = MockSilentHUD()
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: cmd), aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: PipelineMockInputDriver(),
+                                           appLauncher: PipelineMockLauncher()),
+            hud: hud, recipeCache: RecipeCache(recipes: [recipe]), displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception() }, visionLookProvider: { _, _ in nil })
+        _ = await pipeline.executeTranscript(cmd)
+        #expect(await planner.callCount == (typed ? 0 : 1))
+        if typed { #expect(hud.entries.last?.text == "已执行部分步骤，校验未通过，已停止以防重复操作") }
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor
+    func localConfirmationRejectsChangedWindow(adapter: Bool) async {
+        actor Runner: AppAdapterProcessRunning {
+            var calls = 0
+            func run(executablePath: String, arguments: [String], stdinData: Data?, timeoutSeconds: Int) async throws -> String {
+                calls += 1
+                return ""
+            }
+        }
+        let runner = Runner()
+        let driver = PipelineMockInputDriver()
+        let scans = CounterBox()
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: PipelineMockLLM(responses: [[]]),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver,
+                                           appAdapter: AppAdapterExecutor(runner: runner, nativeOpener: nil)),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            activeBundleProvider: { "com.apple.Terminal" },
+            perceptionProvider: { _ in
+                await scans.increment()
+                return self.makeSamplePerception(title: await scans.count == 1 ? "A" : "B", bundle: "com.apple.Terminal")
+            }, visionLookProvider: { _, _ in nil })
+        _ = await pipeline.executeTranscript(adapter ? "运行快捷指令 测试" : "中断命令")
+        #expect(pipeline.currentTriggerActivity == .confirming)
+        let result = await pipeline.confirmPendingActions()
+        #expect(result == .cancelled)
+        #expect(await scans.count == 2)
+        #expect(await runner.calls == 0)
+        #expect(driver.keys.isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func lostReturnKeyUpClearsOnIdleOrEscape(idle: Bool) {
+        var trigger = RightOptionStateMachine()
+        trigger.setActivity(.confirming)
+        _ = trigger.handleKeyDown(keyCode: 36, rawFlags: 0)
+        if idle { trigger.setActivity(.idle) }
+        else { _ = trigger.handleKeyDown(keyCode: 53, rawFlags: 0) }
+        trigger.setActivity(.confirming)
+        #expect(trigger.handleKeyDown(keyCode: 36, rawFlags: 0).emittedEvent == .returnPressed)
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor
+    func externalActionsRespectSafety(safe: Bool) async throws {
+        @MainActor final class Mouse: MouseLocationProviding {
+            var x = 0
+            func currentMouseAXLocation() -> CGPoint? {
+                defer { x += 25 }
+                return CGPoint(x: x, y: 0)
+            }
+        }
+        struct Runner: AppAdapterProcessRunning {
+            func run(executablePath: String, arguments: [String], stdinData: Data?, timeoutSeconds: Int) async throws -> String {
+                Issue.record("Shortcut escaped guard")
+                return ""
+            }
+        }
+        let launcher = PipelineMockLauncher()
+        let executor = ActionExecutor(overlay: PipelineMockOverlaySink(), appLauncher: launcher,
+                                      appAdapter: AppAdapterExecutor(runner: Runner(), nativeOpener: nil),
+                                      mouseLocationProvider: safe ? nil : Mouse())
+        let actions: [AssistantAction] = [.openApp(nameOrBundleId: "Safari"), .openURL(url: "https://example.com"),
+                                          .appAdapter(.runShortcut(name: "测试", input: nil))]
+        for action in actions {
+            var state = AssistantStateMachine(phase: .thinking, safetyMode: .execute)
+            if safe { state.enterSafeMode(reason: .perceptionFailed) }
+            do {
+                let result = try await executor.execute([action], on: display, stateMachine: &state, confirmFirstAction: true)
+                guard !safe, case .pausedByUserMouseMovement = result else { Issue.record("Missing guard"); continue }
+            } catch ActionExecutionError.safeModeActive { #expect(safe) }
+        }
+        #expect(launcher.openedApps.isEmpty && launcher.openedURLs.isEmpty)
+    }
+
     @Test("同一应用换窗后不得确认原窗口的点击")
     @MainActor
     func p0ChangedWindow() async {
@@ -705,7 +802,7 @@ struct SilentCommandPipelineTests {
         #expect(driver.typedTexts.isEmpty)
     }
 
-    @Test("多次确认的配方仅在最后一步验证，异常锁定，未命中重新感知",
+    @Test("多次确认的配方仅在最后一步验证，异常锁定，未命中停止",
           arguments: ["pass", "miss", "error"])
     @MainActor
     func p1ConfirmedRecipe(outcome: String) async throws {
@@ -743,13 +840,13 @@ struct SilentCommandPipelineTests {
         let result = await pipeline.confirmPendingActions()
         #expect(driver.typedTexts == ["一", "二"])
         #expect(await scanner.scans == 1)
-        #expect(await planner.callCount == (outcome == "miss" ? 1 : 0))
-        #expect(await captures.count == (outcome == "miss" ? 1 : 0))
+        #expect(await planner.callCount == 0)
+        #expect(await captures.count == 0)
         #expect(pipeline.stateMachine.safeModeReason == (outcome == "error" ? .screenCaptureBlackFrame : nil))
         switch outcome {
         case "pass":
             guard case .recipeExecuted = result else { Issue.record("验证通过应返回配方成功"); return }
-        case "miss": #expect(result == .noActions)
+        case "miss": #expect(result == .failed("partialExecution"))
         default: #expect(result == .failed(AeroErrorCode.screenCaptureBlackFrame.rawValue))
         }
     }
@@ -830,10 +927,10 @@ struct SilentCommandPipelineTests {
         #expect(pipeline.currentTriggerActivity == .idle)
     }
 
-    @Test("Recipe mismatch replans on a fresh screen. A thrown verification scan blocks input",
+    @Test("Recipe mismatch stops after input. A thrown verification scan blocks input",
           arguments: [false, true])
     @MainActor
-    func p1RecipeRefreshesPerception(failedScan: Bool) async {
+    func recipeMismatchNeverReplays(failedScan: Bool) async {
         actor ScreenProbe: STTProvider, LocalOCRScanner, PureActionLLMProvider {
             let failedScan: Bool
             var verified = false
@@ -888,8 +985,8 @@ struct SilentCommandPipelineTests {
             #expect(await probe.planned.isEmpty)
             #expect(pipeline.stateMachine.safeModeReason == .screenCaptureBlackFrame)
         } else {
-            #expect(await probe.captures == ["after"])
-            #expect(await probe.planned == ["after"])
+            #expect(await probe.captures.isEmpty)
+            #expect(await probe.planned.isEmpty)
         }
     }
 

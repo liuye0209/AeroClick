@@ -101,8 +101,11 @@ public struct RightOptionStateMachine: Sendable, Equatable {
         triggerKeyCode == Self.rightCommandKeyCode ? "右 ⌘" : "右 ⌥"
     }
 
+    mutating func clearHeldConfirmations() { heldConfirmations.removeAll() }
+
     public mutating func setActivity(_ newActivity: TriggerPipelineActivity) {
         activity = newActivity
+        if newActivity == .idle { clearHeldConfirmations() }
         if newActivity == .idle && !isHoldingTrigger {
             isHoldConfirmedListening = false
         }
@@ -192,6 +195,7 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     mutating func handleKeyDown(keyCode: UInt16, rawFlags: UInt64, isRepeat: Bool) -> RightOptionTransition {
         // Active-state Escape interception takes priority and swallows Escape.
         if keyCode == Self.escapeKeyCode {
+            clearHeldConfirmations()
             let isActive = (activity != .idle) || isHoldConfirmedListening
             if isActive {
                 if isHoldingTrigger {
@@ -255,6 +259,7 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     }
 
     private mutating func invalidateCurrentHold() -> RightOptionTransition {
+        clearHeldConfirmations()
         let wasConfirmed = isHoldConfirmedListening
         isHoldDirty = true
         isHoldConfirmedListening = false
@@ -336,6 +341,7 @@ public final class RightOptionEventTapController: @unchecked Sendable {
     private let holdConfirmNanoseconds: UInt64
     private let onEvent: @Sendable (RightOptionTriggerEvent) -> Void
     private var tapThread: Thread?
+    private var screenLockObserver: NSObjectProtocol?
 
     public let displayShortcut: String
 
@@ -349,6 +355,15 @@ public final class RightOptionEventTapController: @unchecked Sendable {
         self.holdConfirmNanoseconds = holdConfirmNanoseconds
         self.onEvent = onEvent
         self.lock = OSAllocatedUnfairLock(initialState: LockedState(stateMachine: machine))
+        screenLockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.lock.withLock { $0.stateMachine.clearHeldConfirmations() }
+        }
+    }
+
+    deinit {
+        if let screenLockObserver { DistributedNotificationCenter.default().removeObserver(screenLockObserver) }
     }
 
     public var status: RightOptionTapStatus {
@@ -401,6 +416,7 @@ public final class RightOptionEventTapController: @unchecked Sendable {
             state.eventTap = nil
             state.runLoop = nil
             state.pendingTimer = nil
+            state.stateMachine.clearHeldConfirmations()
             state.status = .stopped
             return (t, rl, timer)
         }

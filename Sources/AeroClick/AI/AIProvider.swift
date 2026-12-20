@@ -291,29 +291,28 @@ public struct GeminiProvider: PureActionLLMProvider {
         self.transport = transport
     }
 
-    /// Builds a model-safe Gemini `generationConfig` enforcing low-latency thinking guardrails:
-    /// - `gemini-4-*` and `gemini-3.8-*`: explicitly sets `thinkingConfig.thinkingLevel = "LOW"`
-    ///   (never defaults to `HIGH`, never passes `MINIMAL` or deprecated `thinkingBudget`).
-    /// - `gemini-4-*`: omits ignored sampling fields (`temperature`/`topP`/`topK`).
-    /// - Always preserves `maxOutputTokens = 2048` headroom for thinking + compact JSON output,
-    ///   and strictly avoids unsupported fields (`frequencyPenalty`, `presencePenalty`, `candidateCount`).
+    private enum ThinkingMode { case low, lowWithoutSampling }
+    private static let thinkingModes: [String: ThinkingMode] = [
+        "gemini-4-hydrogen": .lowWithoutSampling, "gemini-helium": .lowWithoutSampling,
+        "gemini-4": .lowWithoutSampling, "gemini-3.8": .low, "gemini-3.8-flash": .low
+    ]
+
     public static func buildGenerationConfig(forModel rawModel: String) -> [String: Any] {
         let model = rawModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isGemini4 = model.hasPrefix("gemini-4-") || model == "gemini-4"
-        let isGemini38 = model.hasPrefix("gemini-3.8-") || model == "gemini-3.8"
+        let mode = thinkingModes[model]
 
         var generationConfig: [String: Any] = [
             "maxOutputTokens": 2048,
             "responseMimeType": "application/json",
         ]
 
-        if isGemini4 || isGemini38 {
+        if mode != nil {
             generationConfig["thinkingConfig"] = [
                 "thinkingLevel": "LOW",
             ]
         }
 
-        if !isGemini4 {
+        if mode != .lowWithoutSampling {
             generationConfig["temperature"] = 0
         }
 

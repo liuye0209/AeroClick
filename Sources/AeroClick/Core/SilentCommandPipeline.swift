@@ -199,6 +199,7 @@ public final class SilentCommandPipeline {
     private struct PendingRecipe: Sendable {
         let match: RecipeMatch
         let transcript: String
+        let progress: ExecutionProgress
     }
 
     private struct PendingConfirmation: Sendable {
@@ -209,6 +210,7 @@ public final class SilentCommandPipeline {
         let window: ConfirmationWindow?
         let target: SoMElement?
         let recipe: PendingRecipe?
+        let trace = TurnLatency.current
 
         init(actions: [AssistantAction], display: DisplayBounds, reason: String, hudSummary: String?,
              window: ConfirmationWindow? = nil, map: SoMElementMap = .empty, recipe: PendingRecipe? = nil) {
@@ -337,7 +339,8 @@ public final class SilentCommandPipeline {
     }
 
     private func executeBatch(
-        _ actions: [AssistantAction], on display: DisplayBounds, confirmFirstAction: Bool = false
+        _ actions: [AssistantAction], on display: DisplayBounds, confirmFirstAction: Bool = false,
+        progress: ExecutionProgress = ExecutionProgress()
     ) async throws -> ActionBatchOutcome {
         let actionStart = ContinuousClock.now
         defer { TurnLatency.current?.record("actionMs", since: actionStart) }
@@ -352,7 +355,7 @@ public final class SilentCommandPipeline {
         }
         let outcome = try await actionExecutor.execute(
             actions, on: display, stateMachine: &machine,
-            confirmFirstAction: confirmFirstAction, validate: validate
+            confirmFirstAction: confirmFirstAction, progress: progress, validate: validate
         )
         try validate()
         // Only the phase belongs to the batch. Policy changes belong to the live pipeline.
@@ -626,6 +629,14 @@ public final class SilentCommandPipeline {
         guard stateMachine.phase == .confirming, let pending = pendingConfirmation else {
             return .noActions
         }
+        return await TurnLatency.$current.withValue(pending.trace) {
+            defer { pending.trace?.log() }
+            return await confirm(pending)
+        }
+    }
+
+    private func confirm(_ pending: PendingConfirmation) async -> SilentCommandResult {
+        let progress = pending.recipe?.progress ?? ExecutionProgress()
         let turnID = activeTurnID
         var current: Bool { !Task.isCancelled && activeTurnID == turnID }
         pendingConfirmation = nil
@@ -647,7 +658,9 @@ public final class SilentCommandPipeline {
                 throw ActionExecutionError.elementNotFound(id)
             }
             if let window = pending.window {
+                let scanStart = ContinuousClock.now
                 let fresh = await perceptionProvider(pending.display)
+                pending.trace?.record("perceptionMs", since: scanStart)
                 guard current else { return .cancelled }
                 if let reason = fresh.perceptionError { throw ActionExecutionError.safeModeActive(reason) }
                 let foreground = activeBundleProvider()
@@ -666,12 +679,12 @@ public final class SilentCommandPipeline {
                     return .cancelled
                 }
             }
-            let outcome = try await executeBatch(pending.actions, on: pending.display, confirmFirstAction: true)
+            let outcome = try await executeBatch(pending.actions, on: pending.display, confirmFirstAction: true, progress: progress)
             guard current else { return .cancelled }
             switch outcome {
             case let .completed(executedCount, _):
                 if let recipe = pending.recipe {
-                    return await finishRecipe(recipe.match, transcript: recipe.transcript, turnID: turnID,
+                    return await finishRecipe(recipe.match, progress: progress, transcript: recipe.transcript, turnID: turnID,
                                               sttMs: 0, sttMode: "confirmed_recipe", turnStart: stageStart)
                 }
                 let summary = pending.hudSummary ?? Self.summaryHUD(for: pending.actions)
@@ -701,6 +714,7 @@ public final class SilentCommandPipeline {
                 via: .confirmation
             )
             enterSafeMode(reason: reason)
+            if progress.hasSideEffects { return stopPartialExecution(reason.rawValue) }
             Self.logExecutionFailure(
                 descriptor,
                 error: ActionExecutionError.safeModeActive(reason),
@@ -715,6 +729,7 @@ public final class SilentCommandPipeline {
             return .cancelled
         } catch {
             guard current else { return .cancelled }
+            if progress.hasSideEffects { return stopPartialExecution() }
             let descriptor = Self.describeExecutionFailure(error, via: .confirmation)
             let elapsedMs = Self.elapsedMilliseconds(since: stageStart)
             if descriptor.isCancellation {
@@ -803,6 +818,7 @@ public final class SilentCommandPipeline {
         let display = displayProvider()
         let activeBundleID = activeBundleProvider()
 
+        let progress = ExecutionProgress()
         // Stage 1: 0-Token Lightweight AppAdapter (native NSWorkspace fast-path or bounded osascript/shortcuts)
         if let adapterMatch = AppAdapter.match(transcript: transcript, activeBundleIdentifier: activeBundleID) {
             let adapterName = adapterMatch.command.adapterName
@@ -810,7 +826,7 @@ public final class SilentCommandPipeline {
             do {
                 stateMachine.resetToIdle()
                 try? stateMachine.transition(to: .thinking)
-                let outcome = try await executeBatch([.appAdapter(adapterMatch.command)], on: display)
+                let outcome = try await executeBatch([.appAdapter(adapterMatch.command)], on: display, progress: progress)
                 guard current else { return .cancelled }
                 let adapterMs = Self.elapsedMilliseconds(since: stageStart)
                 lastAdapterMetric = AdapterExecutionMetric(adapter: adapterName, elapsedMs: adapterMs, succeeded: true)
@@ -823,14 +839,8 @@ public final class SilentCommandPipeline {
                     hud.showStatus(adapterMatch.hudSummary, durationSeconds: Self.defaultHUDDurationSeconds)
                     return .appAdapterExecuted(adapterMatch)
                 case let .awaitingConfirmation(_, pendingActions, reason):
-                    pendingConfirmation = PendingConfirmation(
-                        actions: pendingActions,
-                        display: display,
-                        reason: reason,
-                        hudSummary: adapterMatch.hudSummary
-                    )
-                    hud.showStatus("⚠️ 需确认: \(reason) (↵ 放行 / Esc 取消)", durationSeconds: nil)
-                    return .awaitingConfirmation(reason: reason)
+                    return await requestLocalConfirmation(pendingActions, on: display, reason: reason,
+                            summary: adapterMatch.hudSummary, bundle: activeBundleID, turnID: turnID)
                 case .stoppedDueToNoVisualChange:
                     hud.showStatus(adapterMatch.hudSummary, durationSeconds: Self.defaultHUDDurationSeconds)
                     return .appAdapterExecuted(adapterMatch)
@@ -846,6 +856,12 @@ public final class SilentCommandPipeline {
                 guard current else { return .cancelled }
                 let adapterMs = Self.elapsedMilliseconds(since: stageStart)
                 lastAdapterMetric = AdapterExecutionMetric(adapter: adapterName, elapsedMs: adapterMs, succeeded: false)
+                if progress.hasSideEffects { return stopPartialExecution() }
+                if case let ActionExecutionError.safeModeActive(reason) = error {
+                    enterSafeMode(reason: reason)
+                    hud.showStatus("安全模式已阻止操作", durationSeconds: Self.failureHUDDurationSeconds)
+                    return .failed(reason.rawValue)
+                }
                 let descriptor = Self.describeExecutionFailure(error, via: .appAdapter)
                 Self.logExecutionFailure(
                     descriptor,
@@ -897,7 +913,10 @@ public final class SilentCommandPipeline {
                     if stateMachine.phase == .listening {
                         try stateMachine.transition(to: .thinking)
                     }
-                    let outcome = try await executeBatch([fastMatch.action], on: display)
+                    let interrupt = fastMatch.action == .hotkey(key: "c", modifiers: [.control])
+                    let action = interrupt ? AssistantAction.hotkey(key: "c", modifiers: [.control], highRisk: true)
+                                           : fastMatch.action
+                    let outcome = try await executeBatch([action], on: display)
                     guard current else { return .cancelled }
                     switch outcome {
                     case .completed:
@@ -916,14 +935,8 @@ public final class SilentCommandPipeline {
                         hud.showStatus(fastMatch.hudSummary, durationSeconds: Self.defaultHUDDurationSeconds)
                         return .fastPathExecuted(fastMatch)
                     case let .awaitingConfirmation(_, pendingActions, reason):
-                        pendingConfirmation = PendingConfirmation(
-                            actions: pendingActions,
-                            display: display,
-                            reason: reason,
-                            hudSummary: fastMatch.hudSummary
-                        )
-                        hud.showStatus("⚠️ 需确认: \(reason) (↵ 放行 / Esc 取消)", durationSeconds: nil)
-                        return .awaitingConfirmation(reason: reason)
+                        return await requestLocalConfirmation(pendingActions, on: display, reason: reason,
+                            summary: fastMatch.hudSummary, bundle: activeBundleID, turnID: turnID)
                     case .stoppedDueToNoVisualChange:
                         hud.showStatus("已停止", durationSeconds: Self.defaultHUDDurationSeconds)
                         return .fastPathExecuted(fastMatch)
@@ -1006,11 +1019,11 @@ public final class SilentCommandPipeline {
                     recipeWindow = ConfirmationWindow(snapshot)
                     actionExecutor.updateElementMap(snapshot.elementMap)
                 }
-                let outcome = try await executeBatch(actions, on: display)
+                let outcome = try await executeBatch(actions, on: display, progress: progress)
                 guard current else { return .cancelled }
                 switch outcome {
                 case .completed:
-                    return await finishRecipe(recipeMatch, transcript: transcript, turnID: turnID,
+                    return await finishRecipe(recipeMatch, progress: progress, transcript: transcript, turnID: turnID,
                                               sttMs: sttMs, sttMode: sttMode, turnStart: turnStart)
                 case let .awaitingConfirmation(_, pendingActions, reason):
                     pendingConfirmation = PendingConfirmation(
@@ -1019,7 +1032,7 @@ public final class SilentCommandPipeline {
                         reason: reason,
                         hudSummary: recipeMatch.hudSummary,
                         window: recipeWindow, map: actionExecutor.currentElementMap,
-                        recipe: PendingRecipe(match: recipeMatch, transcript: transcript)
+                        recipe: PendingRecipe(match: recipeMatch, transcript: transcript, progress: progress)
                     )
                     hud.showStatus("⚠️ 需确认: \(reason) (↵ 放行 / Esc 取消)", durationSeconds: nil)
                     return .awaitingConfirmation(reason: reason)
@@ -1033,6 +1046,7 @@ public final class SilentCommandPipeline {
             } catch let ActionExecutionError.safeModeActive(reason) {
                 guard current else { return .cancelled }
                 enterSafeMode(reason: reason)
+                if progress.hasSideEffects { return stopPartialExecution(reason.rawValue) }
                 hud.showStatus("⚠️ 安全模式 [\(reason.rawValue)] 已禁用点击", durationSeconds: 3.5)
                 return .failed(reason.rawValue)
             } catch is CancellationError {
@@ -1041,6 +1055,7 @@ public final class SilentCommandPipeline {
                 return .cancelled
             } catch {
                 guard current else { return .cancelled }
+                if progress.hasSideEffects { return stopPartialExecution() }
                 let descriptor = Self.describeExecutionFailure(error, via: .recipe)
                 Self.logExecutionFailure(
                     descriptor,
@@ -1057,8 +1072,41 @@ public final class SilentCommandPipeline {
                                   turnStart: turnStart, turnID: turnID)
     }
 
+    private func requestLocalConfirmation(
+        _ actions: [AssistantAction], on display: DisplayBounds, reason: String,
+        summary: String, bundle: String?, turnID: UUID
+    ) async -> SilentCommandResult {
+        let start = ContinuousClock.now
+        let snapshot = await perceptionProvider(display)
+        TurnLatency.current?.record("perceptionMs", since: start)
+        guard !Task.isCancelled, activeTurnID == turnID else { return .cancelled }
+        if let error = snapshot.perceptionError {
+            enterSafeMode(reason: error)
+            hud.showStatus("安全模式已阻止操作", durationSeconds: Self.failureHUDDurationSeconds)
+            return .failed(error.rawValue)
+        }
+        guard display == displayProvider(), activeBundleProvider() == bundle,
+              bundle == nil || snapshot.bundleIdentifier == bundle,
+              !snapshot.windowAXFrame.isEmpty, stateMachine.phase == .confirming else {
+            stateMachine.resetToIdle()
+            hud.showStatus("目标已变化，请重新发出指令", durationSeconds: Self.failureHUDDurationSeconds)
+            return .cancelled
+        }
+        actionExecutor.updateElementMap(snapshot.elementMap)
+        pendingConfirmation = PendingConfirmation(actions: actions, display: display, reason: reason,
+            hudSummary: summary, window: ConfirmationWindow(snapshot), map: snapshot.elementMap)
+        hud.showStatus("⚠️ 需确认: \(reason) (↵ 放行 / Esc 取消)", durationSeconds: nil)
+        return .awaitingConfirmation(reason: reason)
+    }
+
+    private func stopPartialExecution(_ reason: String = "partialExecution") -> SilentCommandResult {
+        stateMachine.resetToIdle()
+        hud.showStatus("已执行部分步骤，校验未通过，已停止以防重复操作", durationSeconds: Self.failureHUDDurationSeconds)
+        return .failed(reason)
+    }
+
     private func finishRecipe(
-        _ match: RecipeMatch, transcript: String, turnID: UUID, sttMs: Int, sttMode: String,
+        _ match: RecipeMatch, progress: ExecutionProgress, transcript: String, turnID: UUID, sttMs: Int, sttMode: String,
         turnStart: ContinuousClock.Instant
     ) async -> SilentCommandResult {
         let verifyStart = ContinuousClock.now
@@ -1067,11 +1115,12 @@ public final class SilentCommandPipeline {
         guard !Task.isCancelled, turnID == activeTurnID else { return .cancelled }
         if let reason = verification.perceptionError {
             enterSafeMode(reason: reason)
+            if progress.hasSideEffects { return stopPartialExecution(reason.rawValue) }
             hud.showStatus("⚠️ 安全模式 [\(reason.rawValue)] 已禁用点击", durationSeconds: 3.5)
             return .failed(reason.rawValue)
         }
         guard verification.passed else {
-            // Replan against the post-action window without replaying the macro.
+            if progress.hasSideEffects { return stopPartialExecution() }
             AeroLogger.trigger.info("Recipe verification mismatch; refreshing perception")
             return await executeModel(transcript, on: displayProvider(), sttMs: sttMs, sttMode: sttMode,
                                       turnStart: turnStart, turnID: turnID)

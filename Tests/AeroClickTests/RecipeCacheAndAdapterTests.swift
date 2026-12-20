@@ -223,9 +223,9 @@ struct RecipeCacheAndAdapterTests {
         #expect(fail.failedExpectation == .ocrContains("不存在的联系人"))
     }
 
-    @Test("SilentCommandPipeline replays WeChat recipe with 0 LLM calls on OCR pass, and falls back to LLM on OCR miss")
+    @Test("SilentCommandPipeline replays WeChat recipe with 0 LLM calls on OCR pass, and stops on OCR miss")
     @MainActor
-    func pipelineRecipeHitZeroTokenAndFallbackOnVerifyFail() async {
+    func pipelineRecipeStopsOnVerifyFail() async {
         // Case 1: OCR verification passes -> 0 LLM calls!
         let passOCR = MockRecipeOCRScanner(labels: ["张三", "聊天记录"])
         let passLLM = RecipeTestLLM()
@@ -278,7 +278,7 @@ struct RecipeCacheAndAdapterTests {
             Issue.record("Expected .recipeExecuted, got \(hitResult)")
         }
 
-        // Case 2: OCR verification fails -> falls back to LLM!
+        // Case 2: OCR verification fails after input -> stop
         let failOCR = MockRecipeOCRScanner(labels: ["无搜索结果"])
         let failLLM = RecipeTestLLM(actionsToReturn: [.wait(milliseconds: 1)])
         let failExecutor = ActionExecutor(
@@ -317,12 +317,8 @@ struct RecipeCacheAndAdapterTests {
         )
 
         let fallbackResult = await failPipeline.executeTranscript("微信搜张三")
-        #expect(await failLLM.callCount == 1)
-        if case .llmExecuted = fallbackResult {
-            // expected fallback to LLM after verification miss
-        } else {
-            Issue.record("Expected .llmExecuted fallback when recipe verification fails, got \(fallbackResult)")
-        }
+        #expect(await failLLM.callCount == 0)
+        guard case .failed = fallbackResult else { Issue.record("Unexpected replay"); return }
     }
 
     @Test("Plain '新建标签页' in active browser yields to fast-path Cmd+T instead of osascript AppAdapter, while explicit browser new-tab still matches")
@@ -460,16 +456,18 @@ struct RecipeCacheAndAdapterTests {
         #expect(metric.elapsedMs < 500)
     }
 
-    @Test("AppAdapter timeout falls back to LLM without losing parallel perception and records failed adapter metric")
+    @Test("Adapter retries only if launch never occurred", arguments: [true, false])
     @MainActor
-    func appAdapterTimeoutFallsBackAndRecordsMetric() async throws {
-        actor FailingRunner: AppAdapterProcessRunning {
+    func adapterFallbackRequiresNoDispatch(started: Bool) async throws {
+        struct FailingRunner: AppAdapterProcessRunning {
+            let started: Bool
             func run(executablePath: String, arguments: [String], stdinData: Data?, timeoutSeconds: Int) async throws -> String {
+                if !started { throw AdapterNotStarted() }
                 throw AppAdapterError.timedOut
             }
         }
 
-        let adapter = AppAdapterExecutor(runner: FailingRunner(), nativeOpener: nil, timeoutSeconds: 1)
+        let adapter = AppAdapterExecutor(runner: FailingRunner(started: started), nativeOpener: nil, timeoutSeconds: 1)
         let llm = RecipeTestLLM(actionsToReturn: [.wait(milliseconds: 1)])
         let executor = ActionExecutor(
             overlay: RecipeTestOverlay(),
@@ -506,12 +504,10 @@ struct RecipeCacheAndAdapterTests {
         )
 
         let result = await pipeline.executeTranscript("新建备忘录 测试超时回退")
-        if case .llmExecuted = result {
-            // Expected fallback to LLM after AppAdapter timeout
-        } else {
-            Issue.record("Expected .llmExecuted fallback after AppAdapter timeout, got \(result)")
+        #expect(await llm.callCount == (started ? 0 : 1))
+        if started {
+            guard case .failed = result else { Issue.record("Unexpected replay"); return }
         }
-        #expect(await llm.callCount == 1)
         let metric = try #require(pipeline.lastAdapterMetric)
         #expect(metric.adapter == "notes_create")
         #expect(metric.succeeded == false)

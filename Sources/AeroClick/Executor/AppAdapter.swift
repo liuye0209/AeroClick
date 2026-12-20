@@ -81,6 +81,8 @@ public struct AppAdapterMatch: Sendable, Equatable {
     }
 }
 
+struct AdapterNotStarted: Error {}
+
 public enum AppAdapterError: Error, Sendable, Equatable {
     case processFailed(String)
     case timedOut
@@ -160,7 +162,7 @@ public struct LocalSubprocessRunner: AppAdapterProcessRunning {
                 try process.run()
             } catch {
                 cleanupHandlers()
-                resumeOnce(with: .failure(AppAdapterError.processFailed(error.localizedDescription)))
+                resumeOnce(with: .failure(AdapterNotStarted()))
                 return
             }
 
