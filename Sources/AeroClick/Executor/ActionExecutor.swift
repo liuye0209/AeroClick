@@ -437,7 +437,15 @@ public struct CGEventInputDriver: SystemInputDriver {
     // The event tap must never treat a submitted shortcut as user confirmation.
     static let eventMarker: Int64 = 0x4165726F436C6963
 
-    public init() {}
+    private let emit: @Sendable (CGEvent) -> Void
+
+    public init() { emit = { $0.post(tap: .cghidEventTap) } }
+    init(post: @escaping @Sendable (CGEvent) -> Void) { emit = post }
+
+    private func post(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: Self.eventMarker)
+        emit(event)
+    }
 
     public func click(at axPoint: CGPoint, button: MouseButton) throws {
         let downType: CGEventType = (button == .left) ? .leftMouseDown : .rightMouseDown
@@ -460,8 +468,8 @@ public struct CGEventInputDriver: SystemInputDriver {
             throw ActionExecutionError.eventCreationFailed("click")
         }
 
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        post(down)
+        post(up)
     }
 
     public func doubleClick(at axPoint: CGPoint) throws {
@@ -483,8 +491,8 @@ public struct CGEventInputDriver: SystemInputDriver {
             }
             down.setIntegerValueField(.mouseEventClickState, value: clickState)
             up.setIntegerValueField(.mouseEventClickState, value: clickState)
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            post(down)
+            post(up)
         }
     }
 
@@ -500,8 +508,8 @@ public struct CGEventInputDriver: SystemInputDriver {
                 down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
                 up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
             }
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            post(down)
+            post(up)
         }
     }
 
@@ -527,10 +535,8 @@ public struct CGEventInputDriver: SystemInputDriver {
         }
         down.flags = flags
         up.flags = flags
-        down.setIntegerValueField(.eventSourceUserData, value: Self.eventMarker)
-        up.setIntegerValueField(.eventSourceUserData, value: Self.eventMarker)
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        post(down)
+        post(up)
     }
 
     public func scroll(at axPoint: CGPoint?, deltaX: Int32, deltaY: Int32) throws {
@@ -542,7 +548,7 @@ public struct CGEventInputDriver: SystemInputDriver {
                mouseButton: .left
            )
         {
-            move.post(tap: .cghidEventTap)
+            post(move)
         }
         guard let scrollEvent = CGEvent(
             scrollWheelEvent2Source: nil,
@@ -554,7 +560,7 @@ public struct CGEventInputDriver: SystemInputDriver {
         ) else {
             throw ActionExecutionError.eventCreationFailed("scroll")
         }
-        scrollEvent.post(tap: .cghidEventTap)
+        post(scrollEvent)
     }
 
     public func sleep(milliseconds: Int) async {
@@ -943,7 +949,7 @@ public final class ActionExecutor {
     }
 
     private static let highRiskLabelKeywords = [
-        "删除", "彻底删除", "清空", "销毁", "卸载",
+        "发送", "确认", "允许", "删除", "彻底删除", "清空", "销毁", "卸载",
         "付款", "支付", "转账", "确认付款", "立即支付", "下单", "结算",
         "delete", "remove", "erase", "uninstall", "pay", "payment", "purchase", "transfer", "checkout",
     ]

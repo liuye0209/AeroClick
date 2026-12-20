@@ -187,7 +187,7 @@ struct SilentCommandPipelineTests {
             windowTitle: title,
             windowAXFrame: CGRect(x: 0, y: 0, width: 1000, height: 700),
             elementMap: SoMElementMap(elements: [sendBtn]),
-            manifest: "[1] btn \"发送\"",
+            manifest: "[1] btn \"\(label)\"",
             estimatedTokens: 6,
             axNodeCount: 1,
             ocrLineCount: 0,
@@ -280,10 +280,13 @@ struct SilentCommandPipelineTests {
             onMissingMicPermission: {}
         )
 
-        let result = await pipeline.executeTranscript("点击发送")
+        _ = await pipeline.executeTranscript("点击发送")
+        #expect(driver.clickedPoints.isEmpty)
+        #expect(pipeline.currentTriggerActivity == .confirming)
         #expect(await perceptionCounter.count == 1)
         #expect(await llm.callCount == 1)
         #expect(await llm.receivedVisionFlags == [false])
+        let result = await pipeline.confirmPendingActions()
         #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
         #expect(hud.entries.last?.durationSeconds == 1.5)
         if case let .llmExecuted(actionCount, usedVisionLook) = result {
@@ -319,7 +322,7 @@ struct SilentCommandPipelineTests {
             actionExecutor: executor,
             hud: hud,
             displayProvider: { self.display },
-            perceptionProvider: { _ in self.makeSamplePerception() },
+            perceptionProvider: { _ in self.makeSamplePerception(label: "详情") },
             visionLookProvider: { _, _ in
                 await visionCounter.increment()
                 return Data([0xFF, 0xD8, 0xFF, 0xD9])
@@ -894,10 +897,10 @@ struct SilentCommandPipelineTests {
         let actions: [AssistantAction] = change == "keyboard" ? [.typeText("输入")] : [.typeText("输入"), .clickElement(id: 1)]
         let pipeline = executionPipeline([actions], driver: driver, slow: true) { _ in
             await calls.increment()
-            guard await calls.count > 1 else { return self.makeSamplePerception() }
+            guard await calls.count > 1 else { return self.makeSamplePerception(label: "详情") }
             return self.makeSamplePerception(error: change == "error" ? .screenCaptureBlackFrame : nil,
                                              title: change == "window" ? "其他窗口" : "微信",
-                                             label: ["target", "keyboard"].contains(change) ? "付款" : "发送")
+                                             label: ["target", "keyboard"].contains(change) ? "付款" : "详情")
         }
         #expect(await pipeline.executeTranscript("整理当前内容") == .slowBrainDispatched)
         let deadline = ContinuousClock.now + .seconds(2)
@@ -1500,7 +1503,7 @@ struct SilentCommandPipelineTests {
                 } catch {
                     await tracker.markCancelled()
                 }
-                return self.makeSamplePerception()
+                return self.makeSamplePerception(label: "详情")
             },
             visionLookProvider: { _, _ in nil },
             micPermissionCheck: { true },
@@ -1554,7 +1557,7 @@ struct SilentCommandPipelineTests {
                 } catch {
                     await tracker.markCancelled()
                 }
-                return self.makeSamplePerception()
+                return self.makeSamplePerception(label: "详情")
             },
             visionLookProvider: { _, _ in nil },
             micPermissionCheck: { true },

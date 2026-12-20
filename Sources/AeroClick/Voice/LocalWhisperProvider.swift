@@ -147,7 +147,7 @@ public struct LocalWhisperProvider: STTProvider, Sendable {
         self.baseURL = derived.base
         self.modelsURL = derived.models
         self.transcriptionURL = derived.transcriptions
-        self.model = trimmedModel.isEmpty ? "whisper-1" : trimmedModel
+        self.model = (trimmedModel.isEmpty || trimmedModel.lowercased().hasPrefix("gemini-")) ? "whisper-1" : trimmedModel
         self.language = VoiceConfig.normalizedSTTLanguage(language)
         self.probeTimeoutInterval = min(max(probeTimeoutInterval, 0.1), 1.0)
     }

@@ -189,7 +189,7 @@ struct LocalFastPathTests {
         let safeElement = SoMElement(
             id: 8,
             kind: .btn,
-            label: "发送",
+            label: "详情",
             source: .ax,
             axFrame: CGRect(x: 700, y: 400, width: 80, height: 40),
             axCenter: CGPoint(x: 740, y: 420),

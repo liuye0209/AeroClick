@@ -524,6 +524,8 @@ struct LatencyOptimizationTests {
 
         #expect(await perceptionCounter.count == 1)
         #expect(await llm.callCount == 1)
+        #expect(driver.clickedPoints.isEmpty)
+        _ = await pipeline.confirmPendingActions()
         #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
 
         // A slow capture must never even start on a local hit.

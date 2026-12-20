@@ -1,3 +1,4 @@
+import os
 import CoreGraphics
 import Foundation
 import Testing
@@ -360,13 +361,38 @@ struct ActionExecutorTests {
         }
     }
 
+    @Test func everySyntheticEventIsMarked() throws {
+        let markers = OSAllocatedUnfairLock(initialState: [Int64]())
+        let driver = CGEventInputDriver { event in
+            let marker = event.getIntegerValueField(.eventSourceUserData)
+            markers.withLock { $0.append(marker) }
+        }
+        try driver.click(at: .zero, button: .right)
+        try driver.doubleClick(at: .zero)
+        try driver.typeText("中文")
+        try driver.hotkey(key: "return", modifiers: [])
+        try driver.scroll(at: .zero, deltaX: 0, deltaY: 1)
+        let values = markers.withLock { $0 }
+        #expect(values == Array(repeating: CGEventInputDriver.eventMarker, count: 12))
+    }
+
+    @Test(arguments: ["发送", "确认", "允许"])
+    @MainActor
+    func sensitiveButtonNeedsConfirmation(label: String) {
+        let element = SoMElement(id: 7, kind: .btn, label: label, source: .ax,
+            axFrame: .zero, axCenter: .zero, normalizedFrame: NormalizedRect(x: 0, y: 0, width: 1, height: 1),
+            normalizedCenter: NormalizedPoint(x: 0, y: 0))
+        #expect(ActionExecutor.highRiskReason(for: .clickElement(id: 7),
+            elementMap: SoMElementMap(elements: [element])) != nil)
+    }
+
     @Test("clickElement(id) clicks exact local SoM axCenter, downgrades in Guide Only, and throws on unknown ID")
     @MainActor
     func clickElementByLocalSoMID() async throws {
         let sendElement = SoMElement(
             id: 7,
             kind: .btn,
-            label: "发送",
+            label: "详情",
             source: .fused,
             axFrame: CGRect(x: 900, y: 700, width: 80, height: 36),
             axCenter: CGPoint(x: 940, y: 718),

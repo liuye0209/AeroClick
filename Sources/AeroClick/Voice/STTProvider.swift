@@ -584,7 +584,7 @@ public struct AppleSpeechSTTProvider: STTProvider {
 /// Cloud-first STT router with strict isolation from Apple Speech.
 /// Under `.cloudFirst`, `SFSpeechRecognizer` is NEVER referenced, probed, or instantiated (preventing surprise TCC popups).
 /// When configured with a valid loopback `localWhisperEndpoint`, `.cloudFirst` may fall back to `LocalWhisperProvider`
-/// on missing cloud key, `emptyTranscript`, or retry-exhausted network/429/5xx errors after a sub-second `/models` probe.
+/// on missing cloud key, `emptyTranscript`, or 404 or retry-exhausted network/429/5xx errors after a sub-second `/models` probe.
 /// Apple Speech is only instantiated when `config.sttStrategy == .appleNative`.
 public struct HybridSTTProvider: STTProvider {
     private let config: VoiceConfig
@@ -738,7 +738,7 @@ public struct HybridSTTProvider: STTProvider {
             case .emptyTranscript, .missingAPIKey, .networkTimeout, .networkError:
                 return true
             case let .httpError(statusCode, _):
-                return statusCode == 429 || (500..<600).contains(statusCode)
+                return statusCode == 404 || statusCode == 429 || (500..<600).contains(statusCode)
             default:
                 return false
             }
@@ -758,7 +758,6 @@ public struct HybridSTTProvider: STTProvider {
 
         guard let local = try? LocalWhisperProvider(
             endpointString: rawEndpoint,
-            model: config.sttModel,
             language: config.sttLanguage
         ) else {
             AeroLogger.audio.warning(

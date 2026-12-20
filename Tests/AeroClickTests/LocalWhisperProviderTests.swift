@@ -346,7 +346,7 @@ struct LocalWhisperProviderTests {
 
         let provider = try LocalWhisperProvider(
             endpointString: server.baseURLString,
-            model: "whisper-1",
+            model: "gemini-transcribe-1",
             language: "zh"
         )
 
@@ -404,6 +404,33 @@ struct LocalWhisperProviderTests {
 
         let paths = server.requests.map(\.path)
         #expect(!paths.contains("/should-not-follow"))
+    }
+
+    @Test(arguments: ["disabled", "unhealthy", "healthy"])
+    func cloud404RequiresHealthyLocalWhisper(mode: String) async throws {
+        let server = try LoopbackHTTPTestServer { req in
+            if req.method == "GET" { return .init(statusCode: mode == "healthy" ? 200 : 503, body: Data("{}".utf8)) }
+            return .init(statusCode: 200, body: Data(#"{"text":"打开日历"}"#.utf8))
+        }
+        defer { server.stop() }
+        var config = AppConfig.default.voice
+        config.localWhisperEndpoint = mode == "disabled" ? nil : server.baseURLString
+        let cloud = FailingCloudTransport(statusCode: 404)
+        let provider = HybridSTTProvider(config: config, environment: ["GEMINI_API_KEY": "mock"],
+            secretStore: InMemorySecretStore(), transport: cloud, cloudRetryDelayNanoseconds: 0)
+        if mode == "healthy" {
+            let result = try await provider.transcribe(wavData: sampleWAV)
+            #expect(result.provider == .localWhisper)
+            let body = try #require(server.requests.last?.body)
+            #expect(String(decoding: body, as: UTF8.self).contains("whisper-1"))
+        } else {
+            do {
+                _ = try await provider.transcribe(wavData: sampleWAV)
+                Issue.record("Unexpected local fallback")
+            } catch STTError.httpError(404, _) {}
+            #expect(server.requests.count == (mode == "disabled" ? 0 : 1))
+        }
+        #expect(await cloud.callCount == 1)
     }
 
     @Test("HybridSTTProvider falls back to local Whisper on missing key, emptyTranscript, and 5xx/429/network errors, skipping on probe failure and never touching Apple Speech")

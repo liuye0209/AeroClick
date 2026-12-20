@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreAudio
+import os
 import Foundation
 
 /// Ultra-short macOS system sound cue player for Push-to-Talk start/stop timing (zero external assets).
@@ -403,7 +404,14 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
     private var engineConfigObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var coreAudioListenerBlock: AudioObjectPropertyListenerBlock?
-    private var engineNeedsRebuild = false
+    // The engine queue serializes lifecycle operations. Neither taps nor notification
+    // callbacks wait for it. The buffer lock only protects shared capture state.
+    private let engineQueue = DispatchQueue(label: "com.local.aeroclick.audio.engine", qos: .userInitiated)
+    private var engineGeneration: UInt64 = 0
+    private var engineDevice: AudioInputDeviceInfo?
+    private var configInvalidated = OSAllocatedUnfairLock(initialState: false)
+    private var generation: UInt64 = 0
+    var routeGeneration: UInt64 { lock.withLock { generation } }
     private var pcmBuffer = Data()
     private var isRecording = false
     private var tapInstalled = false
@@ -551,11 +559,12 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
             throw AudioRecorderError.audioRouteLost
         }
 
-        lock.lock()
-        defer { lock.unlock() }
-        let audioEngine = acquireOrRebuildEngineLocked()
-        observeConfigurationLocked(audioEngine)
-        audioEngine.prepare()
+        try engineQueue.sync {
+            guard !lock.withLock({ isRecording }) else { return }
+            let audioEngine = try acquireEngine()
+            observeConfiguration(audioEngine)
+            audioEngine.prepare()
+        }
     }
 
     public func startRecording() throws {
@@ -570,16 +579,16 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
             throw AudioRecorderError.audioRouteLost
         }
 
-        lock.lock()
-        defer { lock.unlock() }
+        try engineQueue.sync { try startEngine() }
+    }
 
-        if isRecording {
-            return
+    private func startEngine() throws {
+        guard !lock.withLock({ isRecording }) else { return }
+        let audioEngine = try acquireEngine()
+        lock.withLock {
+            pcmBuffer = Data()
+            byteBudget = PCMByteBudget(limit: maxPCMBytes)
         }
-
-        let audioEngine = acquireOrRebuildEngineLocked()
-        pcmBuffer.removeAll(keepingCapacity: false)
-        byteBudget = PCMByteBudget(limit: maxPCMBytes)
 
         let inputNode = audioEngine.inputNode
         let hardwareFormat = inputNode.inputFormat(forBus: 0)
@@ -591,7 +600,7 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
             AeroLogger.audio.error(
                 "AudioRecorder aborted: invalid input format (hw=\(hardwareFormat.sampleRate, privacy: .public)Hz/\(hardwareFormat.channelCount, privacy: .public)ch, out=\(fallbackOutputFormat.sampleRate, privacy: .public)Hz/\(fallbackOutputFormat.channelCount, privacy: .public)ch)"
             )
-            tearDownEngineLocked()
+            tearDownEngine()
             throw AudioRecorderError.invalidInputFormat
         }
         let inputFormat = selectedTap.format
@@ -618,9 +627,18 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
             tapInstalled = false
         }
 
-        recordingSessionID &+= 1
-        let activeSession = recordingSessionID
-        observeConfigurationLocked(audioEngine)
+        let activeSession = lock.withLock {
+            recordingSessionID &+= 1
+            return recordingSessionID
+        }
+        observeConfiguration(audioEngine)
+        guard routeIsCurrent(),
+              let currentTap = Self.selectTapFormat(hardwareFormat: inputNode.inputFormat(forBus: 0),
+                                                    fallbackOutputFormat: inputNode.outputFormat(forBus: 0)),
+              currentTap.format == inputFormat else {
+            tearDownEngine()
+            throw AudioRecorderError.audioRouteLost
+        }
         activeConverter = converter
         activeTargetFormat = targetFormat
 
@@ -672,19 +690,20 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
 
         do {
             audioEngine.prepare()
+            lock.withLock { isRecording = true }
             try audioEngine.start()
-            isRecording = true
+            guard routeIsCurrent() else { throw AudioRecorderError.audioRouteLost }
             cuePlayer.playStartCue()
             AeroLogger.audio.info(
                 "AudioRecorder started (session=\(activeSession, privacy: .public), input=\(Int(inputFormat.sampleRate), privacy: .public)Hz/\(inputFormat.channelCount, privacy: .public)ch -> target=\(self.config.sampleRateHz, privacy: .public)Hz/1ch)"
             )
         } catch {
-            inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-            activeConverter = nil
-            activeTargetFormat = nil
-            pcmBuffer.removeAll(keepingCapacity: false)
-            tearDownEngineLocked()
+            lock.withLock {
+                isRecording = false
+                pcmBuffer = Data()
+            }
+            tearDownEngine()
+            if let routeError = error as? AudioRecorderError { throw routeError }
             AeroLogger.audio.error("AVAudioEngine.start() failed: \(error.localizedDescription, privacy: .public)")
             throw AudioRecorderError.engineStartFailed(error.localizedDescription)
         }
@@ -697,6 +716,10 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
     /// Stops recording only if `expectedSessionID` is `nil` or matches the active recording session,
     /// drains buffered `AVAudioConverter` tail frames, and releases engine/PCM resources.
     public func stopRecording(expectedSessionID: UInt64?) -> Data? {
+        engineQueue.sync { stopEngine(expectedSessionID: expectedSessionID) }
+    }
+
+    private func stopEngine(expectedSessionID: UInt64?) -> Data? {
         lock.lock()
         if let expectedSessionID, expectedSessionID != recordingSessionID || !isRecording {
             lock.unlock()
@@ -785,7 +808,11 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
 
     /// Keep route probing and engine disposal off the notification thread.
     public func handleAudioEnvironmentChanged(reason: String) {
-        let session = currentSessionID
+        // Invalidate synchronously, even if route probing is queued behind other work.
+        let session = lock.withLock {
+            generation &+= 1
+            return recordingSessionID
+        }
         observerQueue.async { [weak self] in
             self?.recoverAudioEnvironment(reason: reason, session: session)
         }
@@ -794,66 +821,58 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
     private func recoverAudioEnvironment(reason: String, session: UInt64, source: ObjectIdentifier? = nil) {
         dispatchPrecondition(condition: .onQueue(observerQueue))
         let routeAvailable = inputDeviceAvailabilityProvider()
-        lock.lock()
-        guard session == recordingSessionID, source == nil || source == engine.map(ObjectIdentifier.init) else {
-            lock.unlock()
-            return
+        let routeCallback = engineQueue.sync { () -> (@Sendable (AeroErrorCode, UInt64) -> Void)? in
+            guard session == currentSessionID, let engine,
+                  source == nil || source == ObjectIdentifier(engine),
+                  engineGeneration != routeGeneration || configInvalidated.withLock({ $0 }) else { return nil }
+            let callback = lock.withLock {
+                let callback = isRecording ? onRouteLost : nil
+                isRecording = false
+                pcmBuffer = Data()
+                return callback
+            }
+            tearDownEngine()
+            return callback
         }
-        engineNeedsRebuild = true
-        // A replacement device can be available while the old tap is invalid.
-        // stopRecording already owns removal and the converter once it clears tapInstalled.
-        guard !isRecording || tapInstalled else {
-            lock.unlock()
-            return
-        }
-        let lostSession = recordingSessionID
-        let routeCallback = isRecording ? onRouteLost : nil
-        let oldEngine = engine
-        let oldObserver = engineConfigObserver
-        let removeTap = tapInstalled
-        engine = nil
-        engineConfigObserver = nil
-        tapInstalled = false
-        isRecording = false
-        activeConverter = nil
-        activeTargetFormat = nil
-        pcmBuffer = Data()
-        lock.unlock()
-
-        // Never hold the buffer lock while the audio thread drains its last callback.
-        if let oldObserver { NotificationCenter.default.removeObserver(oldObserver) }
-        if removeTap { oldEngine?.inputNode.removeTap(onBus: 0) }
-        oldEngine?.stop()
-        oldEngine?.reset()
         AeroLogger.audio.warning(
             "Audio route/environment changed (\(reason, privacy: .public)); routeAvailable=\(routeAvailable, privacy: .public)"
         )
-        routeCallback?(.audioRouteLost, lostSession)
+        routeCallback?(.audioRouteLost, session)
     }
 
     // MARK: - Engine Lifecycle & Observers
 
-    private func acquireOrRebuildEngineLocked() -> AVAudioEngine {
-        if engineNeedsRebuild || engine == nil {
-            tearDownEngineLocked()
-            let fresh = AVAudioEngine()
-            engine = fresh
-            engineNeedsRebuild = false
-            return fresh
-        }
-        return engine!
+    private func routeIsCurrent() -> Bool {
+        guard let engineDevice, engineDevice.isAvailable,
+              engineDevice == AudioInputDeviceInspector.currentDefaultInputDevice() else { return false }
+        return engineGeneration == routeGeneration && !configInvalidated.withLock { $0 }
     }
 
-    private func observeConfigurationLocked(_ active: AVAudioEngine) {
+    private func acquireEngine() throws -> AVAudioEngine {
+        if let engine, routeIsCurrent() { return engine }
+        tearDownEngine()
+        engineGeneration = routeGeneration
+        let device = AudioInputDeviceInspector.currentDefaultInputDevice()
+        guard device.isAvailable else { throw AudioRecorderError.audioRouteLost }
+        engineDevice = device
+        configInvalidated = OSAllocatedUnfairLock(initialState: false)
+        let fresh = AVAudioEngine()
+        engine = fresh
+        return fresh
+    }
+
+    private func observeConfiguration(_ active: AVAudioEngine) {
+        let invalidated = configInvalidated
         if let engineConfigObserver { NotificationCenter.default.removeObserver(engineConfigObserver) }
         let source = ObjectIdentifier(active)
-        let session = recordingSessionID
+        let session = currentSessionID
         let queue = observerQueue
         engineConfigObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: active, queue: nil
         ) { [weak self] _ in
             // AVAudioEngine delivers this on an internal queue. Do not even acquire the
             // recorder lock here: start/stop may be waiting for this notification to return.
+            invalidated.withLock { $0 = true }
             queue.async { [weak self] in
                 self?.recoverAudioEnvironment(reason: "AVAudioEngineConfigurationChange",
                                               session: session, source: source)
@@ -861,7 +880,7 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
         }
     }
 
-    private func tearDownEngineLocked() {
+    private func tearDownEngine() {
         if let observer = engineConfigObserver {
             NotificationCenter.default.removeObserver(observer)
             engineConfigObserver = nil
@@ -910,13 +929,11 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
     }
 
     private func removeRecoveryObservers() {
-        lock.lock()
-        tearDownEngineLocked()
+        tearDownEngine()
         let wake = wakeObserver
         wakeObserver = nil
         let listener = coreAudioListenerBlock
         coreAudioListenerBlock = nil
-        lock.unlock()
 
         if let wake {
             NSWorkspace.shared.notificationCenter.removeObserver(wake)

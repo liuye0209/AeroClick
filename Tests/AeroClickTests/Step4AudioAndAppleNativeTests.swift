@@ -25,6 +25,15 @@ struct Step4AudioAndAppleNativeTests {
         #expect(!budget.exceeded)
     }
 
+    @Test func queuedRecoveryInvalidatesRouteBeforeProbe() {
+        let recorder = AudioRecorder(micAuthorizationProvider: { false },
+            inputDeviceAvailabilityProvider: { false }, installSystemObservers: false)
+        let before = recorder.routeGeneration
+        recorder.handleAudioEnvironmentChanged(reason: "route")
+        #expect(recorder.routeGeneration != before)
+        #expect(recorder.currentSessionID == 0)
+    }
+
     @Test("设备变化的路由检查和拆卸离开通知线程，无需打开麦克风")
     @MainActor
     func p1DeferredAudioRecovery() async {
