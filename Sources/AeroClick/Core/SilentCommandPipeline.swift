@@ -232,6 +232,7 @@ public final class SilentCommandPipeline {
     private var activeExecutionTask: Task<Void, Never>?
     private var slowBrainTask: Task<Void, Never>?
     private var activeLiveAudioPump: LiveAudioPump?
+    private weak var currentLoop: MultiStepExecutionCoordinator?
     private var pendingConfirmation: PendingConfirmation?
     private var lastFastPathScroll: ScrollMemory?
     private let nowProvider: @Sendable () -> Date
@@ -351,6 +352,7 @@ public final class SilentCommandPipeline {
             guard activeTurnID == turn, stateMachine.safetyMode == mode,
                   stateMachine.safeModeReason == reason else { throw CancellationError() }
         }
+        progress.onCompleted = ActionJournal.shared.record
         let outcome = try await actionExecutor.execute(
             actions, on: display, stateMachine: &machine,
             confirmFirstAction: confirmFirstAction, progress: progress, validate: validate
@@ -677,6 +679,10 @@ public final class SilentCommandPipeline {
         do {
             try stateMachine.approveConfirmation()
             notifyActivityChanged()
+            if pending.actions.isEmpty, let loop = pending.loop {
+                return await runLoop(loop, display: pending.display, turnID: turnID)
+            }
+            progress.window = pending.window
             if case let .clickElement(id, _, _) = pending.actions.first, pending.target == nil {
                 throw ActionExecutionError.elementNotFound(id)
             }
@@ -797,6 +803,7 @@ public final class SilentCommandPipeline {
         activeLiveAudioPump?.cancel()
         activeLiveAudioPump = nil
 
+        let completed = currentLoop?.progress.completed ?? 0
         cancelExecutionTasks()
 
         if wasConfirming {
@@ -806,7 +813,7 @@ public final class SilentCommandPipeline {
         }
         notifyActivityChanged()
         hud.clear()
-        hud.showStatus("⏹ 已中止", durationSeconds: Self.defaultHUDDurationSeconds)
+        hud.showStatus(completed > 0 ? "⏹ 已中止，已完成\(completed)步" : "⏹ 已中止", durationSeconds: Self.defaultHUDDurationSeconds)
         return true
     }
 
@@ -843,6 +850,7 @@ public final class SilentCommandPipeline {
             return .emptyTranscript
         }
 
+        hud.showStatus(transcript, durationSeconds: Self.defaultHUDDurationSeconds)
         if sttMode == "live" { liveFailures = 0 }
         let display = displayProvider()
         let activeBundleID = activeBundleProvider()
@@ -1047,6 +1055,7 @@ public final class SilentCommandPipeline {
                         return .cancelled
                     }
                     recipeWindow = ConfirmationWindow(snapshot)
+                    progress.window = recipeWindow
                     actionExecutor.updateElementMap(snapshot.elementMap)
                 }
                 let outcome = try await executeBatch(actions, on: display, progress: progress)
@@ -1302,7 +1311,14 @@ public final class SilentCommandPipeline {
             return .slowBrainDispatched
         }
 
-        return await runLoop(MultiStepExecutionCoordinator(transcript), display: display, turnID: turnID)
+        let loop = MultiStepExecutionCoordinator(transcript)
+        currentLoop = loop
+        loop.startDeadline { [weak self, weak loop] in
+            guard let self, let loop, self.currentLoop === loop, self.activeTurnID == turnID else { return }
+            self.stopAutomation(outcome: "timeout")
+            self.hud.showStatus("已达到90秒上限，已停止", durationSeconds: Self.failureHUDDurationSeconds)
+        }
+        return await runLoop(loop, display: display, turnID: turnID)
     }
 
     private func runLoop(_ loop: MultiStepExecutionCoordinator, display: DisplayBounds, turnID: UUID) async -> SilentCommandResult {
@@ -1314,7 +1330,7 @@ public final class SilentCommandPipeline {
             let outcome = try await loop.run(
                 display: display, planner: aiProvider, executor: actionExecutor,
                 automate: stateMachine.safetyMode == .execute, foreground: activeBundleProvider,
-                perceive: perceptionProvider, look: visionLookProvider,
+                perceive: perceptionProvider, look: visionLookProvider, hud: hud,
                 validate: {
                     guard current, self.displayProvider() == display else { throw CancellationError() }
                     if self.stateMachine.phase == .idle { try self.stateMachine.transition(to: .thinking) }
@@ -1323,15 +1339,19 @@ public final class SilentCommandPipeline {
                 })
             guard current else { return .cancelled }
             if case let .confirm(actions, reason, window) = outcome {
+                if actions.isEmpty { try stateMachine.transition(to: .confirming) }
                 pendingConfirmation = PendingConfirmation(
                     actions: actions, display: display, reason: reason, hudSummary: Self.summaryHUD(for: actions),
                     window: window, map: actionExecutor.currentElementMap, loop: loop
                 )
-                hud.showStatus("⚠️ 需确认: \(reason) (↵ 放行 / Esc 取消)", durationSeconds: nil)
+                hud.showStatus(actions.isEmpty ? reason : "⚠️ 需确认: \(reason) (↵ 放行 / Esc 取消)", durationSeconds: nil)
                 return .awaitingConfirmation(reason: reason)
             }
             stateMachine.resetToIdle()
             switch outcome {
+            case .finished where !loop.evidence.isEmpty:
+                hud.showStatus("✓ " + loop.evidence, durationSeconds: Self.defaultHUDDurationSeconds)
+                return .llmExecuted(actionCount: loop.count, usedVisionLook: loop.usedVision)
             case .finished where loop.count > 0:
                 hud.showStatus(Self.summaryHUD(for: loop.lastActions), durationSeconds: Self.defaultHUDDurationSeconds)
                 return .llmExecuted(actionCount: loop.count, usedVisionLook: loop.usedVision)

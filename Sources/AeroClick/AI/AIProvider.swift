@@ -14,12 +14,17 @@ public enum AIProviderError: Error, Sendable, Equatable {
 }
 
 /// Byte-stable static system prompt pinned at prefix for optimal prompt caching.
-/// Strictly forbids any conversational reply, greeting, or explanation — pure JSON action array ONLY.
+/// Strictly forbids any conversational reply, greeting, or explanation — structured task plan ONLY.
 public enum PureActionSystemPrompt: Sendable {
     public static let staticPrompt: String = """
     AeroClick macOS UI action compiler.
-    Output ONLY a compact minified JSON array of actions (no prose/markdown/whitespace).
-    Rules: use SoM element id for clickElement (never pixel coords); prefer openApp/openURL/shortcut(find); emit look only if SoM lacks visual info; set highRisk:true for delete/quit/payment/transfer. If no action, output [].
+    Output ONLY compact JSON {"status":"continue|done|blocked","actions":[],"progress":"","doneEvidence":"","blockedReason":""}.
+    progress and doneEvidence <=12 characters each. done only with nonempty visible evidence on CURRENT screen, no actions.
+    If uncertain use look, never guess. Missing target or user choice: blocked, specific blockedReason, no actions.
+    continue: use SoM IDs, never pixel coords. One action for app/window changes or uncertain clicks.
+    Same window, clearly visible deterministic low-risk operations: 1-3 actions (focus input then typeText,
+    or calculator typeText "123*456=" once). Prefer openApp/openURL/shortcut(find). Never repeat effects.
+    Set highRisk:true for send/delete/quit/payment/transfer/confirm/allow. Use the user's language for HUD fields.
     Actions:
     {"action":"openApp","target":"WeChat"}
     {"action":"openURL","url":"https://example.com"}
@@ -105,7 +110,7 @@ public enum PureActionJSONParser: Sendable {
         return try wireActions.map(convert)
     }
 
-    private static func stripMarkdownFences(from raw: String) -> String {
+    static func stripMarkdownFences(from raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```") {
             if let firstNewline = text.firstIndex(of: "\n") {
@@ -198,7 +203,7 @@ public enum PureActionJSONParser: Sendable {
 
 // MARK: - OpenAI-Compatible Provider (DeepSeek / OpenAI / Relays)
 
-public struct OpenAICompatibleProvider: PureActionLLMProvider {
+public struct OpenAICompatibleProvider: StructuredPlanner {
     private let config: ProviderEndpointConfig
     private let apiKey: String
     private let transport: any HTTPDataTransport
@@ -213,11 +218,11 @@ public struct OpenAICompatibleProvider: PureActionLLMProvider {
         self.transport = transport
     }
 
-    public func planActions(
+    public func planTask(
         userCommand: String,
         perception: CompiledPerception,
         optionalVisionJPEG: Data?
-    ) async throws -> [AssistantAction] {
+    ) async throws -> TaskPlan {
         let start = ContinuousClock.now
         TurnLatency.current?.append("plannerModel", "openAICompatible/" + config.model)
         defer { TurnLatency.current?.record("llmMs", since: start) }
@@ -276,13 +281,13 @@ public struct OpenAICompatibleProvider: PureActionLLMProvider {
         guard let rawContent = decoded.choices.first?.message.content else {
             throw AIProviderError.emptyResponse
         }
-        return try PureActionJSONParser.parse(rawContent)
+        return try TaskPlan.parse(rawContent)
     }
 }
 
 // MARK: - Gemini Provider
 
-public struct GeminiProvider: PureActionLLMProvider {
+public struct GeminiProvider: StructuredPlanner {
     private let config: ProviderEndpointConfig
     private let apiKey: String
     private let transport: any HTTPDataTransport
@@ -325,11 +330,11 @@ public struct GeminiProvider: PureActionLLMProvider {
         return generationConfig
     }
 
-    public func planActions(
+    public func planTask(
         userCommand: String,
         perception: CompiledPerception,
         optionalVisionJPEG: Data?
-    ) async throws -> [AssistantAction] {
+    ) async throws -> TaskPlan {
         let start = ContinuousClock.now
         let trace = TurnLatency.current
         defer { trace?.record("llmMs", since: start) }
@@ -388,7 +393,7 @@ public struct GeminiProvider: PureActionLLMProvider {
     }
 
     private func planOnce(model: String, budget: Duration, userCommand: String,
-                          perception: CompiledPerception, optionalVisionJPEG: Data?) async throws -> [AssistantAction] {
+                          perception: CompiledPerception, optionalVisionJPEG: Data?) async throws -> TaskPlan {
         let base = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !model.isEmpty,
               let url = URL(string: "\(base)/models/\(model):generateContent")
@@ -482,13 +487,13 @@ public struct GeminiProvider: PureActionLLMProvider {
         guard let text, !text.isEmpty else {
             throw AIProviderError.emptyResponse
         }
-        return try PureActionJSONParser.parse(text)
+        return try TaskPlan.parse(text)
     }
 }
 
 // MARK: - Local CLI Bridge Provider
 
-public struct CLIBridgeProvider: PureActionLLMProvider {
+public struct CLIBridgeProvider: StructuredPlanner {
     private final class ProcessBox: @unchecked Sendable {
         let process: Process
         init(_ process: Process) { self.process = process }
@@ -502,11 +507,11 @@ public struct CLIBridgeProvider: PureActionLLMProvider {
         self.config = config
     }
 
-    public func planActions(
+    public func planTask(
         userCommand: String,
         perception: CompiledPerception,
         optionalVisionJPEG: Data?
-    ) async throws -> [AssistantAction] {
+    ) async throws -> TaskPlan {
         let start = ContinuousClock.now
         TurnLatency.current?.append("plannerModel", "cliBridge/default")
         defer { TurnLatency.current?.record("llmMs", since: start) }
@@ -538,7 +543,7 @@ public struct CLIBridgeProvider: PureActionLLMProvider {
         }
 
         try Task.checkCancellation()
-        return try PureActionJSONParser.parse(rawOutput)
+        return try TaskPlan.parse(rawOutput)
     }
 
     private static func runProcess(
@@ -603,7 +608,7 @@ public struct CLIBridgeProvider: PureActionLLMProvider {
 
 // MARK: - Config-Driven Router
 
-public struct ConfiguredAIProviderRouter: PureActionLLMProvider {
+public struct ConfiguredAIProviderRouter: StructuredPlanner {
     private let config: AppConfig
     private let environment: [String: String]
     private let secretStore: any SecretStore
@@ -625,17 +630,17 @@ public struct ConfiguredAIProviderRouter: PureActionLLMProvider {
         self.transport = transport
     }
 
-    public func planActions(
+    public func planTask(
         userCommand: String,
         perception: CompiledPerception,
         optionalVisionJPEG: Data?
-    ) async throws -> [AssistantAction] {
+    ) async throws -> TaskPlan {
         let isVisionTurn = optionalVisionJPEG?.isEmpty == false
         let selectedKind: AIProviderKind = isVisionTurn
             ? config.effectiveVisionProvider
             : config.effectiveTextProvider
         let provider = try makeProvider(for: selectedKind, isVisionTurn: isVisionTurn)
-        return try await provider.planActions(
+        return try await provider.planTask(
             userCommand: userCommand,
             perception: perception,
             optionalVisionJPEG: optionalVisionJPEG

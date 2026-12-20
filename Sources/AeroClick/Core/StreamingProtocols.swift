@@ -144,6 +144,8 @@ public protocol PureActionLLMProvider: Sendable {
     /// that must not block foreground interactive state and supports `Esc` cancellation.
     var isSlowBrain: Bool { get }
 
+    func planTask(userCommand: String, perception: CompiledPerception, optionalVisionJPEG: Data?) async throws -> TaskPlan
+
     func planActions(
         userCommand: String,
         perception: CompiledPerception,
@@ -153,6 +155,10 @@ public protocol PureActionLLMProvider: Sendable {
 
 public extension PureActionLLMProvider {
     var isSlowBrain: Bool { false }
+    func planTask(userCommand: String, perception: CompiledPerception, optionalVisionJPEG: Data?) async throws -> TaskPlan {
+        let actions = try await planActions(userCommand: userCommand, perception: perception, optionalVisionJPEG: optionalVisionJPEG)
+        return TaskPlan(status: .continue, actions: actions)
+    }
 }
 
 // MARK: - Dual-Brain Slow Async Worker (Background Coding CLIs)

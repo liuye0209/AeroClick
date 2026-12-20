@@ -229,7 +229,7 @@ struct LatencyOptimizationTests {
             if exit == "confirmed" { await pipeline.handleReturnKey()?.value }
             if exit == "declined" { _ = pipeline.handleEscapeKey() }
         }
-        let expected = exit == "confirmed" ? "success" : exit == "declined" ? "cancelled" : exit
+        let expected = exit == "confirmed" ? "success" : exit == "declined" ? "cancelled" : exit == "noActions" ? "missingEvidence" : exit
         let summary = pipeline.latency.summary
         #expect(summary.contains("turnOutcome=" + expected))
         let total = try #require(summary.split(separator: " ").first { $0.hasPrefix("totalMs=") })

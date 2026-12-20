@@ -73,6 +73,12 @@ private actor PipelineMockLLM: PureActionLLMProvider {
         self.responses = responses
     }
 
+    func planTask(userCommand: String, perception: CompiledPerception, optionalVisionJPEG: Data?) async throws -> TaskPlan {
+        let explicitEnd = responses.first?.isEmpty == true
+        let actions = try await planActions(userCommand: userCommand, perception: perception, optionalVisionJPEG: optionalVisionJPEG)
+        return TaskPlan(status: explicitEnd ? .done : .continue, actions: actions, doneEvidence: explicitEnd ? "已验证" : "")
+    }
+
     func planActions(
         userCommand: String,
         perception: CompiledPerception,
@@ -173,7 +179,7 @@ struct SilentCommandPipelineTests {
                                       frameHash: UInt64? = nil, label: String = "发送", bundle: String = "com.tencent.xinWeChat") -> CompiledPerception {
         let sendBtn = SoMElement(
             id: 1,
-            kind: .btn,
+            kind: label == "搜索" ? .input : .btn,
             label: label,
             source: .ax,
             axFrame: CGRect(x: 800, y: 600, width: 80, height: 32),
@@ -1380,10 +1386,10 @@ struct SilentCommandPipelineTests {
 
         // 1. FastPath missing app falls back to LLM; LLM-stage appLaunchFailed still surfaces specific app-not-found HUD
         let launcher = PipelineMockLauncher()
-        launcher.openAppError = ActionExecutionError.appLaunchFailed("不存在的App")
+        launcher.openAppError = ActionExecutionError.appLaunchFailed("Safari")
         let hud = MockSilentHUD()
         let llm = ErrorThrowingLLM(isSlowBrain: false)
-        await llm.setActions([.openApp(nameOrBundleId: "不存在的App")])
+        await llm.setActions([.openApp(nameOrBundleId: "Safari")])
         let executor = ActionExecutor(
             overlay: PipelineMockOverlaySink(),
             inputDriver: PipelineMockInputDriver(),
@@ -1391,7 +1397,7 @@ struct SilentCommandPipelineTests {
         )
         let pipeline = SilentCommandPipeline(
             recorder: PipelineMockRecorder(),
-            sttProvider: PipelineMockSTT(transcript: "打开不存在的App"),
+            sttProvider: PipelineMockSTT(transcript: "打开Safari"),
             aiProvider: llm,
             actionExecutor: executor,
             hud: hud,
@@ -1402,11 +1408,11 @@ struct SilentCommandPipelineTests {
             onMissingMicPermission: {}
         )
 
-        let fastFallbackFail = await pipeline.executeTranscript("打开不存在的App")
+        let fastFallbackFail = await pipeline.executeTranscript("打开Safari")
         if case .failed = fastFallbackFail {
             let text = hud.entries.last?.text ?? ""
             #expect(text != "打开失败")
-            #expect(text.contains("不存在的App"))
+            #expect(text.contains("Safari"))
         } else {
             Issue.record("Expected LLM-stage .failed after fast-path fallback, got \(fastFallbackFail)")
         }
@@ -1486,7 +1492,7 @@ struct SilentCommandPipelineTests {
         }
 
         let launcher = PipelineMockLauncher()
-        launcher.openAppError = ActionExecutionError.appLaunchFailed("Muse")
+        launcher.openAppError = ActionExecutionError.appLaunchFailed("Safari")
         let driver = PipelineMockInputDriver()
         let hud = MockSilentHUD()
         let llm = PipelineMockLLM(responses: [[.clickElement(id: 1)]])
@@ -1499,7 +1505,7 @@ struct SilentCommandPipelineTests {
         )
         let pipeline = SilentCommandPipeline(
             recorder: PipelineMockRecorder(),
-            sttProvider: PipelineMockSTT(transcript: "打开我电脑当中的 Muse"),
+            sttProvider: PipelineMockSTT(transcript: "打开我电脑当中的 Safari"),
             aiProvider: llm,
             actionExecutor: executor,
             hud: hud,
@@ -1630,11 +1636,12 @@ extension SilentCommandPipelineTests {
         let pause = ExecutionPause()
         let stopScans = CounterBox()
         let stopDriver = PipelineMockInputDriver()
+        let stopHUD = MockSilentHUD()
         let stopPipeline = SilentCommandPipeline(
             recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
             aiProvider: PipelineMockLLM(responses: [[.typeText("1")], [.typeText("2")]]),
             actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: stopDriver),
-            hud: MockSilentHUD(), displayProvider: { self.display },
+            hud: stopHUD, displayProvider: { self.display },
             perceptionProvider: { _ in
                 await stopScans.increment()
                 let index = await stopScans.count
@@ -1649,6 +1656,7 @@ extension SilentCommandPipelineTests {
         await pause.resume()
         #expect(await task.value == .cancelled)
         #expect(stopDriver.typedTexts == ["1"])
+        #expect(stopHUD.entries.last?.text.contains("已完成1步") == true)
         #expect(stopPipeline.stateMachine.phase == .idle)
     }
 
@@ -1662,7 +1670,7 @@ extension SilentCommandPipelineTests {
         let pause = ExecutionPause()
         let scans = CounterBox()
         let driver = PipelineMockInputDriver()
-        var plans = (1...6).map { [AssistantAction.typeText(String($0))] }
+        var plans = (1...16).map { [AssistantAction.typeText(String($0))] }
         if scenario == "done" || scenario == "confirmed" { plans[2] = [] }
         if scenario == "confirmed" { plans[0] = [.clickElement(id: 1)] }
         if scenario == "replay" { plans[1] = [.typeText("1", highRisk: true)] }
@@ -1701,8 +1709,8 @@ extension SilentCommandPipelineTests {
             #expect(await planner.callCount == 3)
             #expect(driver.typedTexts == (scenario == "confirmed" ? ["2"] : ["1", "2"]))
         case "limit":
-            #expect(await planner.callCount == 5)
-            #expect(driver.typedTexts.count == 5)
+            #expect(await planner.callCount == 15)
+            #expect(driver.typedTexts.count == 15)
             #expect(result == .failed("planningLimit"))
         case "unchanged":
             #expect(await planner.callCount == 2)
@@ -1752,5 +1760,135 @@ extension SilentCommandPipelineTests {
             if scenario == "window" { #expect(await pipeline.confirmPendingActions() == .cancelled) }
         }
         #expect(driver.keys.isEmpty && driver.typedTexts.isEmpty && driver.clickedPoints.isEmpty)
+    }
+}
+
+private actor ScenarioPlanner: StructuredPlanner {
+    var replies: [String]
+    var requests: [String] = []
+    init(_ replies: [String]) { self.replies = replies }
+    func planTask(userCommand: String, perception: CompiledPerception, optionalVisionJPEG: Data?) async throws -> TaskPlan {
+        requests.append(userCommand)
+        return try TaskPlan.parse(replies.isEmpty ? "[]" : replies.removeFirst())
+    }
+}
+
+extension SilentCommandPipelineTests {
+    @MainActor @Test(arguments: ["微信", "书签", "计算器", "受阻", "复核", "空动作", "引导", "连点"])
+    func oneSentenceCompletion(scenario: String) async throws {
+        let driver = PipelineMockInputDriver()
+        let launcher = PipelineMockLauncher()
+        let hud = MockSilentHUD()
+        let scans = CounterBox()
+        let click = #"{"status":"continue","actions":[{"action":"clickElement","id":1}],"progress":"选择目标"}"#
+        let done = #"{"status":"done","actions":[],"doneEvidence":"书签已保存"}"#
+        var command = "把这个页面存成书签"
+        let replies: [String]
+        switch scenario {
+        case "微信":
+            command = "打开微信给张三发消息说我到了"
+            replies = [
+                #"{"status":"continue","action":{"action":"openApp","target":"微信"},"progress":"打开微信"}"#,
+                #"{"status":"continue","actions":[{"action":"clickElement","id":1},{"action":"typeText","text":"张三"}],"progress":"搜索张三"}"#,
+                click, #"{"status":"continue","actions":[{"action":"typeText","text":"我到了"}],"progress":"填写消息"}"#, click]
+        case "计算器":
+            command = "打开计算器算 123*456"
+            replies = [#"{"status":"continue","actions":[{"action":"openApp","target":"计算器"}]}"#,
+                       #"{"status":"continue","actions":[{"action":"typeText","text":"123*456="}]}"#,
+                       #"{"status":"done","doneEvidence":"结果56088","actions":[]}"#]
+        case "受阻": replies = [#"{"status":"blocked","actions":[],"blockedReason":"未找到目标"}"#]
+        case "复核": replies = [#"{"status":"done","actions":[]}"#, done]
+        case "空动作": replies = ["[]", "[]"]
+        case "连点": replies = Array(repeating: click, count: 4)
+        default: replies = [#"{"status":"continue","actions":[{"action":"hotkey","key":"d","modifiers":["command"]}],"progress":"添加书签"}"#, click, done]
+        }
+        let planner = ScenarioPlanner(replies)
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: planner, actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver, appLauncher: launcher),
+            hud: hud, safetyMode: scenario == "引导" ? .guideOnly : .execute, displayProvider: { self.display },
+            perceptionProvider: { _ in
+                await scans.increment()
+                let i = await scans.count
+                let label = scenario == "微信" ? (i == 2 ? "搜索" : i == 3 ? "张三" : "发送") : "添加"
+                return self.makeSamplePerception(frameHash: i.isMultiple(of: 2) ? .max : 0, label: label)
+            }, visionLookProvider: { _, _ in nil })
+        var result = await pipeline.executeTranscript(command)
+        if scenario == "引导" {
+            for _ in 0..<2 {
+                #expect(pipeline.stateMachine.phase == .confirming)
+                result = await pipeline.confirmPendingActions()
+            }
+        }
+        #expect(hud.entries.contains { $0.text.contains(command) })
+        switch scenario {
+        case "微信":
+            #expect(launcher.openedApps == ["微信"])
+            #expect(driver.typedTexts == ["张三", "我到了"])
+            #expect(hud.entries.contains { $0.text.contains("[第3步]") })
+            #expect(driver.clickedPoints.count == 2)
+            #expect(pipeline.stateMachine.phase == .confirming)
+        case "计算器":
+            #expect(launcher.openedApps == ["计算器"])
+            #expect(driver.typedTexts == ["123*456="])
+            #expect(await planner.requests.count == 3)
+            #expect(hud.entries.last?.text.contains("56088") == true)
+        case "受阻":
+            #expect(hud.entries.last?.text.contains("未找到目标") == true)
+            #expect(driver.clickedPoints.isEmpty && driver.typedTexts.isEmpty && driver.keys.isEmpty)
+        case "空动作": #expect(result == .failed("missingEvidence"))
+        case "复核":
+            #expect(await planner.requests.last?.contains("核查") == true)
+            #expect(hud.entries.last?.text.contains("书签已保存") == true)
+        case "连点": #expect(driver.clickedPoints.count == 3)
+        default:
+            #expect(hud.entries.contains { $0.text.contains("[第1步] 添加书签") })
+            #expect(hud.entries.last?.text.contains("书签已保存") == true)
+            #expect(driver.keys.count == (scenario == "引导" ? 0 : 1))
+            #expect(driver.clickedPoints.count == (scenario == "引导" ? 0 : 1))
+        }
+    }
+
+    @MainActor @Test func launchAndInputPolicy() {
+        for action in [AssistantAction.openApp(nameOrBundleId: "Terminal"), .openApp(nameOrBundleId: "陌生应用"),
+                       .openURL(url: "https://github.com.example.org"), .typeText("a\rb"), .typeText("a\nb")] {
+            #expect(ActionExecutor.highRiskReason(for: action) != nil)
+        }
+        #expect(ActionExecutor.highRiskReason(for: .openApp(nameOrBundleId: "微信")) == nil)
+        #expect(ActionExecutor.highRiskReason(for: .openURL(url: "https://github.com")) == nil)
+    }
+}
+
+extension SilentCommandPipelineTests {
+    @MainActor @Test func taskPlanSafetyBoundaries() throws {
+        let plan = try TaskPlan.parse(#"{"status":"done","doneEvidence":"  ","actions":[],"progress":"12345678901234"}"#)
+        #expect(plan.status == .continue)
+        #expect(plan.progress.count == 12)
+        #expect(throws: AIProviderError.self) { try TaskPlan.parse(#"{"status":"done","actions":[{"action":"wait","milliseconds":1}]}"#) }
+        for id in LocalCommandRouter.knownTerminalBundleIdentifiers {
+            #expect(ExecutionSafetyPolicy.terminalRisk(.typeText("x"), bundle: id) != nil)
+            #expect(ExecutionSafetyPolicy.terminalRisk(.hotkey(key: "return"), bundle: id) != nil)
+        }
+        #expect(MultiStepExecutionCoordinator.timeLimit == .seconds(90))
+        let screen = makeSamplePerception(frameHash: 1, label: "下一页")
+        #expect(ExecutionSafetyPolicy.batch([.clickElement(id: 1), .typeText("x")], screen: screen).count == 1)
+        #expect(ExecutionSafetyPolicy.batch([.openApp(nameOrBundleId: "微信"), .typeText("x")], screen: screen).count == 1)
+    }
+
+    @MainActor @Test func ordinaryWindowChangeStopsBeforeInput() async {
+        struct Changed: ForegroundAppProbing {
+            func currentForegroundApp() async -> ForegroundAppInfoSnapshot? {
+                .init(bundleIdentifier: "com.tencent.xinWeChat", appName: "WeChat", windowTitle: "弹窗")
+            }
+        }
+        let driver = PipelineMockInputDriver()
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: PipelineMockLLM(responses: [[.typeText("禁止")]]),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver, foregroundProbe: Changed()),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 0) }, visionLookProvider: { _, _ in nil })
+        _ = await pipeline.executeTranscript("处理当前内容")
+        #expect(driver.typedTexts.isEmpty)
     }
 }

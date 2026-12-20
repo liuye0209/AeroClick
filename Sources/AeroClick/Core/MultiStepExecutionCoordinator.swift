@@ -1,12 +1,15 @@
+import CoreGraphics
 import Foundation
 
 struct ConfirmationWindow: Sendable, Equatable {
+    let id: CGWindowID?
     let bundle: String?
     let app: String
     let title: String?
     let frame: CGRect
 
     init(_ perception: CompiledPerception) {
+        id = perception.windowID
         bundle = perception.bundleIdentifier
         app = perception.appName
         title = perception.windowTitle
@@ -18,7 +21,21 @@ struct ConfirmationWindow: Sendable, Equatable {
 /// Lives for one foreground command, including time spent waiting for a high-risk confirmation.
 @MainActor
 final class MultiStepExecutionCoordinator {
-    static let maxPlanningRounds = 5
+    static let maxPlanningRounds = 15
+    static let timeLimit: Duration = .seconds(90)
+    let deadline = ContinuousClock.now + timeLimit
+    private var timeout: Task<Void, Never>?
+    private(set) var evidence = ""
+    private var rechecking = false
+
+    func startDeadline(_ expire: @escaping @MainActor () -> Void) {
+        timeout = Task { [deadline] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            expire()
+        }
+    }
+
+    deinit { timeout?.cancel() }
     static let maxConsecutiveUnchangedRounds = 2
 
     enum Outcome {
@@ -84,7 +101,7 @@ final class MultiStepExecutionCoordinator {
         case let .clickElement(id, _, _):
             guard let target = screen.elementMap.element(for: id) else { return false }
             let window = ConfirmationWindow(screen)
-            return clicked.contains { $0 == (window, target.label, target.axFrame) }
+            return clicked.filter { $0 == (window, target.label, target.axFrame) }.count >= 3
         case let .typeText(text, _):
             return history.contains { if case let .typeText(old, _) = $0 { old == text } else { false } }
         default:
@@ -93,13 +110,13 @@ final class MultiStepExecutionCoordinator {
     }
 
     private func prompt(for screen: CompiledPerception) -> String {
-        guard screen.frameHash != nil else { return command }
+
         let completed = history.compactMap { try? JSONEncoder().encode($0) }
             .map { String(decoding: $0, as: UTF8.self) }.joined(separator: ",")
         return """
         \(command)
-        Return only the next single action on this screen. Never repeat completed effects.
-        For send, delete, pay, confirm or allow set highRisk:true. When finished return [{"action":"done"}].
+        \(unchanged > 0 ? "上一步似乎未生效，请换一种方式或确认状态" : "")
+        \(rechecking ? "请重新核查当前画面，完成必须给出 doneEvidence，否则继续或说明受阻原因。" : "")
         Completed actions (old element IDs are invalid): [\(completed)]
         """
     }
@@ -112,11 +129,12 @@ final class MultiStepExecutionCoordinator {
         foreground: @MainActor () -> String?,
         perceive: @Sendable (DisplayBounds) async -> CompiledPerception,
         look: @Sendable (NormalizedRect?, DisplayBounds) async throws -> Data?,
+        hud: any SilentHUDFeedback,
         validate: @MainActor () throws -> Void,
         execute: @MainActor ([AssistantAction]) async throws -> ActionBatchOutcome
     ) async throws -> Outcome {
         if plans == 0 { executor.beginTracking(progress) }
-        let limit = Outcome.stopped("planningLimit", "已达到 5 轮规划上限，已停止")
+        let limit = Outcome.stopped("planningLimit", "已达到 15 轮规划上限，已停止")
         while true {
             try validate()
             if previous != nil, let last = history.last {
@@ -139,7 +157,7 @@ final class MultiStepExecutionCoordinator {
             }
             try checkForeground()
             let window = ConfirmationWindow(screen)
-            if let previous {
+            if let previous, !rechecking {
                 guard let hash = screen.frameHash else { throw ActionExecutionError.safeModeActive(.perceptionFailed) }
                 unchanged = previous.window == window && ImageHasher.isUnchanged(previous.hash, hash) ? unchanged + 1 : 0
                 if unchanged >= Self.maxConsecutiveUnchangedRounds {
@@ -150,10 +168,10 @@ final class MultiStepExecutionCoordinator {
             failureStage = "planningFailed"
             let request = prompt(for: screen)
             plans += 1
-            var actions = try await planner.planActions(userCommand: request, perception: screen, optionalVisionJPEG: nil)
+            var plan = try await planner.planTask(userCommand: request, perception: screen, optionalVisionJPEG: nil)
             try validate()
             try checkForeground()
-            if let action = actions.first(where: { if case .look = $0 { true } else { false } }),
+            if let action = plan.actions.first(where: { if case .look = $0 { true } else { false } }),
                case let .look(roi) = action
             {
                 guard plans < Self.maxPlanningRounds else { return limit }
@@ -174,25 +192,46 @@ final class MultiStepExecutionCoordinator {
                 try validate()
                 failureStage = "planningFailed"
                 plans += 1
-                actions = try await planner.planActions(userCommand: request, perception: screen, optionalVisionJPEG: jpeg)
+                plan = try await planner.planTask(userCommand: request, perception: screen, optionalVisionJPEG: jpeg)
                 try validate()
-                if actions.contains(where: { if case .look = $0 { true } else { false } }) {
+                if plan.actions.contains(where: { if case .look = $0 { true } else { false } }) {
                     return .repeatedLook
                 }
             }
-            guard let next = actions.first else { return .finished }
             try checkForeground()
-            let first = requiringApproval(next)
+            switch plan.status {
+            case .blocked: return .stopped("blocked", plan.blockedReason)
+            case .done where !plan.doneEvidence.isEmpty:
+                evidence = plan.doneEvidence
+                return .finished
+            default: break
+            }
+            guard !plan.actions.isEmpty else {
+                if rechecking { return .stopped("missingEvidence", "未能核实任务完成，已停止") }
+                rechecking = true
+                continue
+            }
+            rechecking = false
             if automate && executor.userMoved(progress) { return .paused }
-            if let hash = screen.frameHash, automate {
-                // Never carry a second action or a stale SoM ID across a UI change.
-                actions = [first]
-                if repeated(first, in: screen) { return .stopped("repeatedAction", "已停止，避免重复操作") }
-                previous = (window, hash)
-                history.append(first)
-                if case let .clickElement(id, _, _) = first, let target = screen.elementMap.element(for: id) {
-                    clicked.append((window, target.label, target.axFrame))
+            let proposed = automate ? plan.actions : Array(plan.actions.prefix(1))
+            let actions = screen.frameHash == nil ? plan.actions :
+                ExecutionSafetyPolicy.batch(proposed, screen: screen).map(requiringApproval)
+            progress.window = window
+            if let hash = screen.frameHash {
+                for action in actions {
+                    if automate && repeated(action, in: screen) { return .stopped("repeatedAction", "已停止，避免重复操作") }
+                    history.append(action)
+                    if case let .clickElement(id, _, _) = action, let target = screen.elementMap.element(for: id) {
+                        clicked.append((window, target.label, target.axFrame))
+                    }
                 }
+                previous = (window, hash)
+            }
+            let caption = plan.progress.isEmpty ? ActionJournal.label(actions[0]) : plan.progress
+            let step = "[第\(progress.completed + 1)步] \(caption)"
+            hud.showStatus(step, durationSeconds: nil)
+            progress.nextStep = { [weak hud] number, action in
+                hud?.showStatus("[第\(number)步] \(ActionJournal.label(action))", durationSeconds: nil)
             }
             failureStage = "actionFailed"
             executor.updateElementMap(screen.elementMap)
@@ -203,10 +242,13 @@ final class MultiStepExecutionCoordinator {
             case let .completed(executed, _):
                 count += executed
                 guard previous != nil else { return .finished }
+                if !automate { return .confirm([], step + "，完成后按 ↵", window) }
             case let .awaitingConfirmation(executed, pending, reason):
                 count += executed
                 return .confirm(pending, reason, window)
-            case .stoppedDueToNoVisualChange:
+            case let .stoppedDueToNoVisualChange(executed, _, _):
+                count += executed
+                if previous != nil { continue }
                 return .stopped("unchangedWindow", "已停止：画面未变化")
             case .pausedByUserMouseMovement:
                 return .paused

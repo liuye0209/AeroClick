@@ -169,6 +169,7 @@ public struct CompiledPerception: Sendable, Equatable {
     public let fusedElementCount: Int
     public let ocrElapsedMilliseconds: Double
     public let axTimedOutOrUnavailable: Bool
+    public let windowID: CGWindowID?
     public let frameHash: UInt64?
     public let perceptionError: AeroErrorCode?
 
@@ -185,6 +186,7 @@ public struct CompiledPerception: Sendable, Equatable {
         fusedElementCount: Int,
         ocrElapsedMilliseconds: Double,
         axTimedOutOrUnavailable: Bool,
+        windowID: CGWindowID? = nil,
         frameHash: UInt64? = nil,
         perceptionError: AeroErrorCode? = nil
     ) {
@@ -200,6 +202,7 @@ public struct CompiledPerception: Sendable, Equatable {
         self.fusedElementCount = fusedElementCount
         self.ocrElapsedMilliseconds = ocrElapsedMilliseconds
         self.axTimedOutOrUnavailable = axTimedOutOrUnavailable
+        self.windowID = windowID
         self.frameHash = frameHash
         self.perceptionError = perceptionError
     }
@@ -237,6 +240,7 @@ public enum PerceptionCompiler: Sendable {
         display: DisplayBounds,
         policy: PerceptionCompilerPolicy = .default,
         axTimedOutOrUnavailable: Bool = false,
+        windowID: CGWindowID? = nil,
         frameHash: UInt64? = nil,
         perceptionError: AeroErrorCode? = nil
     ) -> CompiledPerception {
@@ -333,6 +337,7 @@ public enum PerceptionCompiler: Sendable {
             fusedElementCount: elements.count,
             ocrElapsedMilliseconds: ocrResult.elapsedMilliseconds,
             axTimedOutOrUnavailable: axTimedOutOrUnavailable,
+            windowID: windowID,
             frameHash: frameHash,
             perceptionError: perceptionError ?? (elements.isEmpty ? .perceptionFailed : nil)
         )
@@ -382,13 +387,13 @@ public enum PerceptionCompiler: Sendable {
         includeOCR: Bool = true,
         policy: PerceptionCompilerPolicy = .default
     ) async -> CompiledPerception {
-        let frontInfo = await MainActor.run { () -> (name: String, bundleID: String?) in
+        let frontInfo = await MainActor.run { () -> (name: String, bundleID: String?, id: CGWindowID?) in
             guard let front = NSWorkspace.shared.frontmostApplication,
                   front.bundleIdentifier != Bundle.main.bundleIdentifier
             else {
-                return ("Active Window", nil)
+                return ("Active Window", nil, nil)
             }
-            return (front.localizedName ?? front.bundleIdentifier ?? "Active Window", front.bundleIdentifier)
+            return (front.localizedName ?? front.bundleIdentifier ?? "Active Window", front.bundleIdentifier, ForegroundWindow.id(pid: front.processIdentifier))
         }
 
         async let rawAXTask = AXTreeExtractor.captureFocusedWindowRawAsync(
@@ -427,6 +432,7 @@ public enum PerceptionCompiler: Sendable {
             display: display,
             policy: policy,
             axTimedOutOrUnavailable: rawAX == nil,
+            windowID: frontInfo.id,
             frameHash: ocrScan?.frameHash,
             perceptionError: perceptionError ?? (includeOCR && ocrScan?.frameHash == nil ? .perceptionFailed : nil)
         )

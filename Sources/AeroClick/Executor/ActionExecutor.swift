@@ -229,6 +229,7 @@ public struct NSWorkspaceAppLauncher: WorkspaceAppLaunching {
             }
         }
 
+        guard resolution.bundleIdentifiers.isEmpty else { return nil }
         for appName in resolution.appNames {
             if let running = runningApps.first(where: {
                 $0.localizedName?.caseInsensitiveCompare(appName) == .orderedSame
@@ -281,8 +282,10 @@ public struct ForegroundAppInfoSnapshot: Sendable, Equatable {
     public let bundleIdentifier: String?
     public let appName: String
     public let windowTitle: String?
+    public let windowID: CGWindowID?
 
-    public init(bundleIdentifier: String?, appName: String, windowTitle: String?) {
+    public init(bundleIdentifier: String?, appName: String, windowTitle: String?, windowID: CGWindowID? = nil) {
+        self.windowID = windowID
         self.bundleIdentifier = bundleIdentifier
         self.appName = appName
         self.windowTitle = windowTitle
@@ -297,9 +300,9 @@ public struct LiveForegroundAppProbe: ForegroundAppProbing {
     public init() {}
 
     public func currentForegroundApp() async -> ForegroundAppInfoSnapshot? {
-        let frontApp = await MainActor.run { () -> (String?, String)? in
+        let frontApp = await MainActor.run { () -> (String?, String, CGWindowID?)? in
             guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-            return (app.bundleIdentifier, app.localizedName ?? "Unknown")
+            return (app.bundleIdentifier, app.localizedName ?? "Unknown", ForegroundWindow.id(pid: app.processIdentifier))
         }
         guard let frontApp else { return nil }
         let raw = await AXTreeExtractor.captureFocusedWindowRawAsync(
@@ -308,7 +311,7 @@ public struct LiveForegroundAppProbe: ForegroundAppProbing {
         return ForegroundAppInfoSnapshot(
             bundleIdentifier: frontApp.0,
             appName: frontApp.1,
-            windowTitle: raw?.windowTitle
+            windowTitle: raw?.windowTitle, windowID: frontApp.2
         )
     }
 }
@@ -616,6 +619,10 @@ public struct CGEventInputDriver: SystemInputDriver {
 @MainActor
 final class ExecutionProgress {
     var expectedCursor: CGPoint?
+    var window: ConfirmationWindow?
+    var completed = 0
+    var nextStep: ((Int, AssistantAction) -> Void)?
+    var onCompleted: ((Int, AssistantAction) -> Void)?
     var hasSideEffects = false
 }
 
@@ -959,6 +966,7 @@ public final class ActionExecutor {
         for action: AssistantAction,
         elementMap: SoMElementMap = .empty
     ) -> String? {
+        if let risk = ExecutionSafetyPolicy.risk(action) { return risk }
         switch action {
         case .appAdapter(.runShortcut):
             return "运行快捷指令"
@@ -1049,6 +1057,13 @@ public final class ActionExecutor {
         for (index, action) in actions.enumerated() {
             try validate()
 
+            if index > 0 { progress.nextStep?(progress.completed + 1, action) }
+            if let expected = progress.window, let foregroundProbe, Self.isAutomatedInputAction(action) {
+                let fresh = await foregroundProbe.currentForegroundApp()
+                try validate()
+                guard let fresh, expected.bundle == fresh.bundleIdentifier, expected.title == fresh.windowTitle,
+                      expected.id == fresh.windowID else { throw CancellationError() }
+            }
             if stateMachine.safetyMode == .execute,
                Self.isAutomatedInputAction(action),
                let movedDistance = detectUserMouseMovement(from: expectedCursorLocation)
@@ -1071,6 +1086,7 @@ public final class ActionExecutor {
             if stateMachine.safetyMode == .execute,
                !(index == 0 && confirmFirstAction),
                let reason = Self.highRiskReason(for: action, elementMap: currentElementMap)
+                ?? ExecutionSafetyPolicy.terminalRisk(action, bundle: progress.window?.bundle ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             {
                 try transitionToConfirming(&stateMachine)
                 let anchor = defaultCaptionAnchor(on: display)
@@ -1113,6 +1129,8 @@ public final class ActionExecutor {
                 )
             }
             executedCount += 1
+            progress.completed += 1
+            progress.onCompleted?(progress.completed, action)
             if stepResult.downgraded {
                 downgradedCount += 1
             }

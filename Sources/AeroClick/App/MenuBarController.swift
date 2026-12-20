@@ -17,6 +17,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     public var onListenRequested: (@MainActor () -> Void)?
     public var onSafetyModeChanged: (@MainActor (ExecutionSafetyMode) -> Void)?
 
+    private let history = NSMenu(title: "动作流水")
     private let menu = NSMenu()
     private let statusHeaderItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let memoryItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -77,6 +78,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         let pttItem = NSMenuItem(title: "开始语音聆听 (按住 \(triggerDisplay))", action: #selector(startVoiceListening), keyEquivalent: "")
         pttItem.target = self
         menu.addItem(pttItem)
+        menu.addItem(withTitle: history.title, action: nil, keyEquivalent: "").submenu = history
         menu.addItem(.separator())
 
         let panelItem = NSMenuItem(title: "打开控制面板 (AeroClick Panel)", action: #selector(openControlPanel), keyEquivalent: "p")
@@ -132,6 +134,11 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     public func menuWillOpen(_ menu: NSMenu) {
+        history.removeAllItems()
+        let entries = ActionJournal.shared.entries
+        for entry in entries.isEmpty ? ["暂无动作"] : entries.reversed() {
+            history.addItem(withTitle: entry, action: nil, keyEquivalent: "")
+        }
         refreshMenuState()
     }
 

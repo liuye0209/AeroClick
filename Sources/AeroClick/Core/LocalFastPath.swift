@@ -22,6 +22,8 @@ public enum AppAliasResolver: Sendable {
     }
 
     private static let catalog: [AliasEntry] = [
+        AliasEntry(displayName: "提醒事项", aliases: ["提醒事项", "reminders"],
+                   bundleIdentifiers: ["com.apple.reminders"], appNames: ["Reminders"]),
         AliasEntry(
             displayName: "微信",
             aliases: ["微信", "wechat", "weixin", "wx"],
@@ -690,7 +692,8 @@ public enum LocalFastPath: Sendable {
         }
 
         let trimmedTarget = stripTrailingFillers(target)
-        guard !trimmedTarget.isEmpty, !containsCompoundIntent(trimmedTarget) else {
+        guard !trimmedTarget.hasPrefix("计算器算"), !trimmedTarget.hasPrefix("计算器 算"),
+              !trimmedTarget.isEmpty, !containsCompoundIntent(trimmedTarget) else {
             return nil
         }
 
