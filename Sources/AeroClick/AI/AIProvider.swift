@@ -9,6 +9,7 @@ public enum AIProviderError: Error, Sendable, Equatable {
     case emptyResponse
     case invalidActionJSON(String)
     case cliProcessFailed(String)
+    case plannerTimedOut(Int)
     case cliTimedOut
 }
 
@@ -325,10 +326,65 @@ public struct GeminiProvider: PureActionLLMProvider {
         optionalVisionJPEG: Data?
     ) async throws -> [AssistantAction] {
         let start = ContinuousClock.now
-        TurnLatency.current?.append("plannerModel", "gemini/" + config.model)
-        defer { TurnLatency.current?.record("llmMs", since: start) }
+        let trace = TurnLatency.current
+        defer { trace?.record("llmMs", since: start) }
+        let primary = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.validModel(primary) else { throw AIProviderError.invalidEndpoint("Gemini") }
+        trace?.append("plannerModel", "gemini/" + primary)
+        let backups = config.fallbackModels ?? ["gemini-3.8-flash", "gemini-helium"]
+        var models = [primary]
+        for raw in backups {
+            let model = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if model.hasPrefix("gemini-"), Self.validModel(model), !models.contains(model) {
+                models.append(model)
+            }
+        }
+
+        let deadline = start + .seconds(7)
+        var attempts = 0
+        defer { trace?.append("llmAttemptCount", String(attempts)) }
+        for model in models {
+            if model != primary { trace?.append("fallbackModelUsed", model) }
+            // Retry only the primary. A missing model never benefits from a retry.
+            let limit = model == primary ? 2 : 1
+            for index in 0..<limit {
+                try Task.checkCancellation()
+                let budget = min(Duration.milliseconds(2500), ContinuousClock.now.duration(to: deadline))
+                guard budget > .zero else { throw AIProviderError.plannerTimedOut(attempts) }
+                attempts += 1
+                do {
+                    return try await planOnce(model: model, budget: budget, userCommand: userCommand,
+                                              perception: perception, optionalVisionJPEG: optionalVisionJPEG)
+                } catch {
+                    try Task.checkCancellation()
+                    let retry: Bool
+                    switch error {
+                    case let AIProviderError.httpError(code, _) where [503, 429, 404].contains(code):
+                        retry = code != 404 && index + 1 < limit
+                        if !retry && model == models.last {
+                            throw AIProviderError.httpError(statusCode: code, message: "Gemini 规划失败（\(attempts) 次）")
+                        }
+                    case URLError.timedOut:
+                        retry = index + 1 < limit
+                        if !retry && model == models.last { throw AIProviderError.plannerTimedOut(attempts) }
+                    case URLError.cancelled: throw CancellationError()
+                    default: throw error
+                    }
+                    if !retry { break }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+            }
+        }
+        throw AIProviderError.plannerTimedOut(attempts)
+    }
+
+    private static func validModel(_ model: String) -> Bool {
+        model.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$"#, options: .regularExpression) != nil
+    }
+
+    private func planOnce(model: String, budget: Duration, userCommand: String,
+                          perception: CompiledPerception, optionalVisionJPEG: Data?) async throws -> [AssistantAction] {
         let base = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        let model = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty,
               let url = URL(string: "\(base)/models/\(model):generateContent")
         else {
@@ -365,11 +421,34 @@ public struct GeminiProvider: PureActionLLMProvider {
             options: [.sortedKeys, .withoutEscapingSlashes]
         )
 
-        let (data, response) = try await transport.sendGeminiPlan(request)
+        // URLRequest limits inactivity. The structured deadline also bounds trickling responses.
+        request.timeoutInterval = Double(budget.components.seconds) + Double(budget.components.attoseconds) / 1e18
+        var status = "na"
+        defer {
+            if Task.isCancelled { status = "cancelled" }
+            TurnLatency.current?.append("llmHTTPStatus", status)
+            AeroLogger.trigger.info("Gemini attempt model=\(model, privacy: .public) llmHTTPStatus=\(status, privacy: .public)")
+        }
+        let (data, response) = try await withThrowingTaskGroup(of: (Data, HTTPURLResponse).self) { group in
+            group.addTask { [request] in try await transport.sendGeminiPlan(request) }
+            group.addTask {
+                try await Task.sleep(for: budget)
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            do {
+                return try await group.next()!
+            } catch {
+                if let urlError = error as? URLError {
+                    status = urlError.code == .timedOut ? "timeout" :
+                        (urlError.code == .cancelled ? "cancelled" : "network_\(urlError.errorCode)")
+                }
+                throw error
+            }
+        }
+        status = String(response.statusCode)
         guard (200..<300).contains(response.statusCode) else {
-            let rawMsg = String(data: data.prefix(240), encoding: .utf8) ?? ""
-            let safeMsg = DiagnosticReportRedactor.redact(rawMsg)
-            throw AIProviderError.httpError(statusCode: response.statusCode, message: safeMsg)
+            throw AIProviderError.httpError(statusCode: response.statusCode, message: HTTPFailureKind.message(response.statusCode))
         }
 
         struct GeminiResponse: Decodable {

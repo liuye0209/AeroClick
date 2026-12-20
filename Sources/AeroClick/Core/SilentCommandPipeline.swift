@@ -1525,6 +1525,8 @@ public final class SilentCommandPipeline {
                 return ExecutionFailureDescriptor(category: "llm_empty_response", hudMessage: "LLM 响应为空")
             case .invalidActionJSON:
                 return ExecutionFailureDescriptor(category: "llm_parse_failed", hudMessage: "LLM 响应解析失败")
+            case let .plannerTimedOut(count):
+                return ExecutionFailureDescriptor(category: "llm_timeout", hudMessage: "Gemini 规划超时（\(count) 次）")
             case .cliTimedOut:
                 return ExecutionFailureDescriptor(category: "slow_brain_timeout", hudMessage: "后台指令超时")
             case .cliProcessFailed:

@@ -49,7 +49,7 @@ final class TurnLatency: Sendable {
             return key + "=" + String(format: "%.3f", ms)
         }
         let network = ["dnsMs", "tcpMs", "tlsMs", "ttfbMs", "requestSendMs", "serverWaitMs", "responseReadMs",
-                       "llmRequestBytes", "llmTTFBMs", "llmRequestSendMs", "llmServerWaitMs", "llmResponseReadMs",
+                       "llmAttemptCount", "llmHTTPStatus", "fallbackModelUsed", "llmRequestBytes", "llmTTFBMs", "llmRequestSendMs", "llmServerWaitMs", "llmResponseReadMs",
                        "reused", "httpStatus", "closeCode", "upgradeStatus", "liveBeforeRelease"].map {
             $0 + "=" + (labels[$0] ?? "na")
         } + ["retryCount=" + (labels["retryCount"] ?? "0")]

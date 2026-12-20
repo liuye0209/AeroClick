@@ -542,3 +542,69 @@ struct GeminiUnifiedArchitectureTests {
         }
     }
 }
+
+extension GeminiUnifiedArchitectureTests {
+    @Test(arguments: [503, 429, 404, -1001])
+    func plannerFallbackAndMetrics(status: Int) async throws {
+        let failure: ScriptedHTTPTransport.Step = status < 0 ? .error(URLError(.timedOut)) :
+            .response(statusCode: status, body: "privateFixture")
+        let steps = Array(repeating: failure, count: status == 404 ? 1 : 2)
+        let transport = ScriptedHTTPTransport(steps: steps + [
+            .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"[{\"action\":\"clickElement\",\"id\":1}]"}]}}]}"#)
+        ])
+        let config = try JSONDecoder().decode(ProviderEndpointConfig.self, from: Data(
+            #"{"model":"gemini-main","fallbackModels":["gemini-main","gemini-future"],"baseURL":"https://mock.invalid","apiKeyEnv":"GEMINI_API_KEY"}"#.utf8))
+        let trace = TurnLatency()
+        let provider = GeminiProvider(config: config, apiKey: "mock", transport: transport)
+        let actions = try await TurnLatency.$current.withValue(trace) {
+            try await provider.planActions(userCommand: "fixture", perception: samplePerception, optionalVisionJPEG: Data([1]))
+        }
+        #expect(actions.count == 1)
+        let requests = await transport.capturedRequests
+        #expect(requests.count == steps.count + 1)
+        #expect(requests.last?.url?.path == "/models/gemini-future:generateContent")
+        for request in requests {
+            #expect(request.timeoutInterval <= 3)
+            let body = try #require(try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any])
+            let generation = try #require(body["generationConfig"] as? [String: Any])
+            #expect(generation["maxOutputTokens"] as? Int == 2048)
+            #expect((generation["thinkingConfig"] as? [String: String])?["thinkingLevel"] == "LOW")
+            #expect(String(decoding: request.httpBody!, as: UTF8.self).contains("inlineData"))
+        }
+        let statuses = steps.map { _ in status < 0 ? "timeout" : String(status) } + ["200"]
+        #expect(trace.summary.contains("llmHTTPStatus=" + statuses.joined(separator: ">")))
+        #expect(trace.summary.contains("fallbackModelUsed=gemini-future"))
+        #expect(trace.summary.contains("llmAttemptCount=\(requests.count)"))
+    }
+
+    @Test func plannerExhaustionAndAuthStop() async throws {
+        for code in [503, 401] {
+            let transport = ScriptedHTTPTransport(steps: Array(repeating: .response(statusCode: code, body: "privateFixture"), count: 6))
+            let provider = GeminiProvider(config: AppConfig.default.providers.gemini, apiKey: "mock", transport: transport)
+            do {
+                _ = try await provider.planActions(userCommand: "fixture", perception: samplePerception, optionalVisionJPEG: nil)
+                Issue.record("Expected HTTP failure")
+            } catch let AIProviderError.httpError(status, message) {
+                #expect(status == code)
+                #expect(!message.contains("privateFixture"))
+                if code == 503 { #expect(message.contains("4 次")) }
+            }
+            #expect(await transport.capturedRequests.count == (code == 503 ? 4 : 1))
+        }
+    }
+}
+
+extension GeminiUnifiedArchitectureTests {
+    @Test func cancelledPlannerDoesNotReportTimeoutOrRetry() async throws {
+        let transport = ScriptedHTTPTransport(steps: [.error(URLError(.cancelled))])
+        let provider = GeminiProvider(config: AppConfig.default.providers.gemini, apiKey: "mock", transport: transport)
+        let trace = TurnLatency()
+        await #expect(throws: CancellationError.self) {
+            _ = try await TurnLatency.$current.withValue(trace) {
+                try await provider.planActions(userCommand: "fixture", perception: samplePerception, optionalVisionJPEG: nil)
+            }
+        }
+        #expect(trace.summary.contains("llmHTTPStatus=cancelled"))
+        #expect(await transport.capturedRequests.count == 1)
+    }
+}

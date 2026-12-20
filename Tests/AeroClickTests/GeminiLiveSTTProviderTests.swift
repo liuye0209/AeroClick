@@ -480,3 +480,19 @@ struct GeminiLiveSTTProviderTests {
         Issue.record("valid frame emitted rejection")
     }
 }
+
+@Test func rejectionInterruptsBlockedAudio() async throws {
+    let socket = MockLiveWebSocketTask(receiveSteps: [
+        .message(#"{"setupComplete":{}}"#, delayNanoseconds: 20_000_000),
+        .message("bad", delayNanoseconds: 30_000_000)
+    ], blockSend: "audio/pcm")
+    let session = try await GeminiLiveSTTProvider(
+        endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+        connector: MockLiveWebSocketConnector(tasks: [socket]),
+        finalizationTimeoutNanoseconds: 800_000_000
+    ).startSession()
+    await session.sendPCMChunk(Data(repeating: 1, count: 3200))
+    try await socket.waitForBlockedSend()
+    await #expect(throws: STTError.liveRecognitionFailed) { _ = try await session.finish() }
+    await socket.checkClosedOnce()
+}

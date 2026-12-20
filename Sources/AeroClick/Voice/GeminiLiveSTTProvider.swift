@@ -551,8 +551,7 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
             deadlineTask?.cancel()
             if finishRequested { armDeadline(setup: false) }
             scheduleWriter()
-            // Drain the pre-setup backlog before processing a queued end event.
-            await writerTask?.value
+            // Keep receiving failures even while the FIFO writer is backpressured.
 
         case .malformedResponse:
             transitionToFailed(STTError.liveRecognitionFailed, reason: "malformedResponse")

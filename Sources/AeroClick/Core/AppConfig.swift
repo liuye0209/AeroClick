@@ -17,6 +17,7 @@ public struct ProviderEndpointConfig: Codable, Sendable, Equatable {
     public var model: String
     public var apiKeyEnv: String
     public var apiKey: String?
+    public var fallbackModels: [String]?
 
     public init(baseURL: String, model: String, apiKeyEnv: String, apiKey: String? = nil) {
         self.baseURL = baseURL
