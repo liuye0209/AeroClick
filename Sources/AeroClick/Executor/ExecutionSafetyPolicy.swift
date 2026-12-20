@@ -44,6 +44,42 @@ enum ExecutionSafetyPolicy {
     private static let sensitiveMarkers: [String] = [
         "sk-", "ghp_", "aiza", "bearer ", "password", "passwd", "secret", "token", "apikey", "api_key"
     ]
+    private static let tierAChineseKeywords: [String] = [
+        "发送", "允许", "删除", "彻底删除", "清空", "销毁", "卸载",
+        "付款", "支付", "转账", "确认付款", "立即支付", "下单", "结算",
+        "提交", "同意", "批准", "授权", "发布", "发表",
+        "确认提交", "确认发送", "确认支付", "立即下单", "格式化",
+    ]
+    private static let tierAEnglishPhrases: [[String]] = [
+        ["send"], ["allow"], ["delete"], ["remove"], ["erase"], ["uninstall"],
+        ["pay"], ["payment"], ["purchase"], ["transfer"], ["checkout"],
+        ["submit"], ["approve"], ["authorize"], ["agree"], ["consent"],
+        ["publish"], ["place", "order"], ["wipe"], ["format"],
+    ]
+    private static let tierBChineseKeywords: [String] = [
+        "确定", "确认", "继续",
+    ]
+    private static let tierBEnglishPhrases: [[String]] = [
+        ["ok"], ["confirm"], ["continue"], ["accept"], ["yes"],
+    ]
+    private static let highRiskContextChineseKeywords: [String] = [
+        "删除", "移除", "覆盖", "重置", "支付", "购买", "永久", "权限",
+    ]
+    private static let highRiskContextEnglishPhrases: [[String]] = [
+        ["delete"], ["remove"], ["overwrite"], ["reset"], ["permanently"], ["payment"], ["revoke"],
+    ]
+    private static let safeNegationChinesePrefixes: [String] = [
+        "暂不", "取消", "拒绝", "不",
+    ]
+    private static let safeNegationEnglishPrefixes: [String] = [
+        "don't", "do not", "cancel", "disagree", "decline",
+    ]
+    private static let destructiveChineseKeywords: [String] = [
+        "删除", "清空", "卸载", "格式化", "覆盖", "永久",
+    ]
+    private static let destructiveEnglishPhrases: [[String]] = [
+        ["delete"], ["erase"], ["wipe"], ["format"], ["uninstall"], ["overwrite"], ["remove"],
+    ]
 
     @MainActor static func expectedBundles(after action: AssistantAction?) -> Set<String> {
         switch action {
@@ -180,6 +216,74 @@ enum ExecutionSafetyPolicy {
         }
     }
 
+    static func normalizeButtonLabel(_ raw: String) -> String {
+        var text = raw
+            .replacingOccurrences(of: "’", with: "'")
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        while !text.isEmpty {
+            if text.hasSuffix("...") {
+                text.removeLast(3)
+            } else if text.hasSuffix("->") {
+                text.removeLast(2)
+            } else if text.hasSuffix("…") || text.hasSuffix("→") || text.hasSuffix(">") {
+                text.removeLast(1)
+            } else {
+                break
+            }
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text
+    }
+
+    static func isHighRiskButtonLabel(_ label: String) -> Bool {
+        let normalized = normalizeButtonLabel(label)
+        guard !normalized.isEmpty else { return false }
+        let tokens = englishWordTokens(in: normalized)
+        if hasSafeNegationPrefix(normalized) {
+            return containsDestructiveKeyword(normalized: normalized, tokens: tokens)
+        }
+        return tierAChineseKeywords.contains(where: { normalized.contains($0) })
+            || containsEnglishPhrase(tierAEnglishPhrases, in: tokens)
+    }
+
+    static func isTierBButtonLabel(_ label: String) -> Bool {
+        let normalized = normalizeButtonLabel(label)
+        guard !normalized.isEmpty else { return false }
+        let tokens = englishWordTokens(in: normalized)
+        if hasSafeNegationPrefix(normalized) {
+            return containsDestructiveKeyword(normalized: normalized, tokens: tokens)
+        }
+        return tierBChineseKeywords.contains(where: { normalized.contains($0) })
+            || containsEnglishPhrase(tierBEnglishPhrases, in: tokens)
+    }
+
+    static func hasHighRiskWindowContext(_ windowTitle: String?) -> Bool {
+        guard let windowTitle else { return false }
+        let normalized = normalizeButtonLabel(windowTitle)
+        guard !normalized.isEmpty else { return false }
+        let tokens = englishWordTokens(in: normalized)
+        return highRiskContextChineseKeywords.contains(where: { normalized.contains($0) })
+            || containsEnglishPhrase(highRiskContextEnglishPhrases, in: tokens)
+    }
+
+    static func contextualButtonRisk(
+        _ action: AssistantAction,
+        elementMap: SoMElementMap = .empty,
+        windowTitle: String? = nil
+    ) -> String? {
+        guard case let .clickElement(id, _, _) = action,
+              let label = elementMap.element(for: id)?.label,
+              hasHighRiskWindowContext(windowTitle),
+              isTierBButtonLabel(label)
+        else {
+            return nil
+        }
+        let summary = actionSummary(for: action, elementMap: elementMap)
+        return "高危操作 · \(summary)"
+    }
+
     static func risk(_ action: AssistantAction) -> String? {
         switch action {
         case let .openApp(name):
@@ -307,6 +411,45 @@ enum ExecutionSafetyPolicy {
             }
         }
         return result.isEmpty ? Array(actions.prefix(1)) : result
+    }
+
+    private static func englishWordTokens(in text: String) -> [String] {
+        text.split { !($0.isASCII && $0.isLetter) }.map(String.init)
+    }
+
+    private static func containsEnglishPhrase(_ phrases: [[String]], in tokens: [String]) -> Bool {
+        guard !tokens.isEmpty else { return false }
+        for phrase in phrases {
+            let count = phrase.count
+            guard count > 0, tokens.count >= count else { continue }
+            if count == 1 {
+                if tokens.contains(phrase[0]) { return true }
+            } else {
+                for start in 0...(tokens.count - count) where Array(tokens[start..<(start + count)]) == phrase {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func hasSafeNegationPrefix(_ normalized: String) -> Bool {
+        if safeNegationChinesePrefixes.contains(where: { normalized.hasPrefix($0) }) {
+            return true
+        }
+        for prefix in safeNegationEnglishPrefixes where normalized.hasPrefix(prefix) {
+            if normalized.count == prefix.count { return true }
+            let nextChar = normalized[normalized.index(normalized.startIndex, offsetBy: prefix.count)]
+            if !(nextChar.isASCII && nextChar.isLetter) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func containsDestructiveKeyword(normalized: String, tokens: [String]) -> Bool {
+        destructiveChineseKeywords.contains(where: { normalized.contains($0) })
+            || containsEnglishPhrase(destructiveEnglishPhrases, in: tokens)
     }
 
     private static func normalizedToken(_ value: String?) -> String? {

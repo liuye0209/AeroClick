@@ -376,7 +376,7 @@ struct ActionExecutorTests {
         #expect(values == Array(repeating: CGEventInputDriver.eventMarker, count: 12))
     }
 
-    @Test(arguments: ["发送", "确认", "允许", "Send", "Confirm", "Allow"])
+    @Test(arguments: ["发送", "允许", "Send", "Allow"])
     @MainActor
     func sensitiveButtonNeedsConfirmation(label: String) {
         let element = SoMElement(id: 7, kind: .btn, label: label, source: .ax,
@@ -384,6 +384,34 @@ struct ActionExecutorTests {
             normalizedCenter: NormalizedPoint(x: 0, y: 0))
         #expect(ActionExecutor.highRiskReason(for: .clickElement(id: 7),
             elementMap: SoMElementMap(elements: [element])) != nil)
+    }
+
+    @Test(arguments: ["确认", "确定", "继续", "Confirm", "Continue", "OK", "Accept", "Yes"])
+    @MainActor
+    func tierBNavigationButtonsOnlyConfirmInHighRiskWindowContext(label: String) {
+        let element = SoMElement(id: 7, kind: .btn, label: label, source: .ax,
+            axFrame: .zero, axCenter: .zero, normalizedFrame: NormalizedRect(x: 0, y: 0, width: 1, height: 1),
+            normalizedCenter: NormalizedPoint(x: 0, y: 0))
+        let map = SoMElementMap(elements: [element])
+        // Ordinary context (no window or benign title) does NOT trigger confirmation.
+        #expect(ActionExecutor.highRiskReason(for: .clickElement(id: 7), elementMap: map) == nil)
+        let benignWindow = ConfirmationWindow(CompiledPerception(
+            appName: "System Settings", bundleIdentifier: "com.apple.systempreferences", windowTitle: "通用设置",
+            windowAXFrame: .zero, elementMap: map, manifest: "", estimatedTokens: 0,
+            axNodeCount: 1, ocrLineCount: 0, fusedElementCount: 1, ocrElapsedMilliseconds: 0,
+            axTimedOutOrUnavailable: false, frameHash: 1
+        ))
+        #expect(ActionExecutor.confirmationReason(for: .clickElement(id: 7), elementMap: map, window: benignWindow) == nil)
+        // High-risk dialog/window context upgrades Tier B button to confirmation.
+        let riskyWindow = ConfirmationWindow(CompiledPerception(
+            appName: "Finder", bundleIdentifier: "com.apple.finder", windowTitle: "确认永久删除文件",
+            windowAXFrame: .zero, elementMap: map, manifest: "", estimatedTokens: 0,
+            axNodeCount: 1, ocrLineCount: 0, fusedElementCount: 1, ocrElapsedMilliseconds: 0,
+            axTimedOutOrUnavailable: false, frameHash: 1
+        ))
+        let reason = ActionExecutor.confirmationReason(for: .clickElement(id: 7), elementMap: map, window: riskyWindow)
+        #expect(reason != nil)
+        #expect(reason?.contains("点击元素 [7]") == true)
     }
 
     @Test("clickElement(id) clicks exact local SoM axCenter, downgrades in Guide Only, and throws on unknown ID")

@@ -134,4 +134,110 @@ extension TapToTalkTests {
         let bounce = state.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: 1_380_000_000)
         #expect(bounce.emittedEvent == nil)
     }
+
+    @Test func tapDurationBoundaryAcceptsUpTo400msAndRejectsLongerHolds() {
+        let flags = CGEventFlags.maskAlternate.rawValue | RightOptionStateMachine.rightOptionDeviceFlag
+        var state = RightOptionStateMachine(mode: .tapToTalk)
+        #expect(state.maxTapHoldNanoseconds == 400_000_000)
+
+        // 300ms hold triggers .beginListening.
+        state.setActivity(.idle)
+        _ = state.handleFlagsChanged(keyCode: 61, rawFlags: flags, uptimeNanoseconds: 1_000_000_000)
+        let at300 = state.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: 1_300_000_000)
+        #expect(at300.emittedEvent == .beginListening)
+
+        // Exact 400ms boundary triggers .endListening when listening.
+        state.setActivity(.listening)
+        _ = state.handleFlagsChanged(keyCode: 61, rawFlags: flags, uptimeNanoseconds: 2_000_000_000)
+        let at400 = state.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: 2_400_000_000)
+        #expect(at400.emittedEvent == .endListening)
+
+        // 401ms hold is discarded without emitting or changing state.
+        state.setActivity(.idle)
+        _ = state.handleFlagsChanged(keyCode: 61, rawFlags: flags, uptimeNanoseconds: 3_000_000_000)
+        let at401 = state.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: 3_401_000_000)
+        #expect(at401.emittedEvent == nil)
+        #expect(state.activity == .idle)
+        #expect(!state.isHoldingTrigger)
+        #expect(state.pressedAtNanoseconds == nil)
+
+        // 800ms hold is also discarded without emitting or changing state.
+        _ = state.handleFlagsChanged(keyCode: 61, rawFlags: flags, uptimeNanoseconds: 4_000_000_000)
+        let at800 = state.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: 4_800_000_000)
+        #expect(at800.emittedEvent == nil)
+        #expect(state.activity == .idle)
+    }
+
+    @Test func longHoldReleaseDoesNotPolluteTapDebounce() {
+        let flags = CGEventFlags.maskAlternate.rawValue | RightOptionStateMachine.rightOptionDeviceFlag
+        var state = RightOptionStateMachine(mode: .tapToTalk)
+        state.setActivity(.idle)
+
+        // Long hold (800ms) is ignored and must NOT update lastTapTimestamp.
+        _ = state.handleFlagsChanged(keyCode: 61, rawFlags: flags, uptimeNanoseconds: 1_000_000_000)
+        let longRelease = state.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: 1_800_000_000)
+        #expect(longRelease.emittedEvent == nil)
+
+        // Normal 100ms tap starting 50ms after long release (within 250ms debounce window) succeeds.
+        _ = state.handleFlagsChanged(keyCode: 61, rawFlags: flags, uptimeNanoseconds: 1_850_000_000)
+        let quickTap = state.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: 1_950_000_000)
+        #expect(quickTap.emittedEvent == .beginListening)
+    }
+
+    @Test func chordModifiersKeysAndActivityTransitionsInvalidateTapPress() {
+        let rightOpt = CGEventFlags.maskAlternate.rawValue | RightOptionStateMachine.rightOptionDeviceFlag
+        var state = RightOptionStateMachine(mode: .tapToTalk)
+        var t: UInt64 = 1_000_000_000
+
+        // 1. Ordinary key pressed while holding Right Option invalidates pressedAtNanoseconds.
+        state.setActivity(.idle)
+        _ = state.handleFlagsChanged(keyCode: 61, rawFlags: rightOpt, uptimeNanoseconds: t)
+        #expect(state.pressedAtNanoseconds == t)
+        _ = state.handleKeyDown(keyCode: 8, rawFlags: rightOpt) // C
+        #expect(state.pressedAtNanoseconds == nil)
+        _ = state.handleKeyUp(keyCode: 8)
+        let afterKey = state.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: t + 80_000_000)
+        #expect(afterKey.emittedEvent == nil)
+
+        // 2. Other modifiers (⌘, ⇧, ⌃, Left ⌥) while holding Right Option invalidate pressedAtNanoseconds.
+        let otherModifiers: [(UInt16, UInt64)] = [
+            (55, rightOpt | CGEventFlags.maskCommand.rawValue),
+            (56, rightOpt | CGEventFlags.maskShift.rawValue),
+            (59, rightOpt | CGEventFlags.maskControl.rawValue),
+            (58, rightOpt | RightOptionStateMachine.leftOptionDeviceFlag),
+        ]
+        for (modKey, modFlags) in otherModifiers {
+            t += 500_000_000
+            state.setActivity(.idle)
+            _ = state.handleFlagsChanged(keyCode: 61, rawFlags: rightOpt, uptimeNanoseconds: t)
+            #expect(state.pressedAtNanoseconds == t)
+            _ = state.handleFlagsChanged(keyCode: modKey, rawFlags: modFlags, uptimeNanoseconds: t + 20_000_000)
+            #expect(state.pressedAtNanoseconds == nil)
+            _ = state.handleFlagsChanged(keyCode: modKey, rawFlags: rightOpt, uptimeNanoseconds: t + 40_000_000)
+            let release = state.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: t + 80_000_000)
+            #expect(release.emittedEvent == nil)
+        }
+
+        // 3. Transitioning to .busy or .confirming mid-hold clears pressedAtNanoseconds even if returning to .idle before release.
+        for transient in [TriggerPipelineActivity.busy, .confirming] {
+            t += 500_000_000
+            state.setActivity(.idle)
+            _ = state.handleFlagsChanged(keyCode: 61, rawFlags: rightOpt, uptimeNanoseconds: t)
+            #expect(state.pressedAtNanoseconds == t)
+            state.setActivity(transient)
+            #expect(state.pressedAtNanoseconds == nil)
+            state.setActivity(.idle)
+            let release = state.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: t + 80_000_000)
+            #expect(release.emittedEvent == nil)
+        }
+
+        // 4. Push-to-talk mode remains unaffected by the 400ms tap ceiling.
+        var ptt = RightOptionStateMachine(mode: .pushToTalk)
+        let down = ptt.handleFlagsChanged(keyCode: 61, rawFlags: rightOpt, uptimeNanoseconds: 10_000_000_000)
+        let token = down.scheduleHoldTimerToken
+        #expect(token != nil)
+        #expect(ptt.handleHoldTimerFired(token: token!).emittedEvent == .beginListening)
+        let up = ptt.handleFlagsChanged(keyCode: 61, rawFlags: 0, uptimeNanoseconds: 10_800_000_000)
+        #expect(up.emittedEvent == .endListening)
+    }
 }

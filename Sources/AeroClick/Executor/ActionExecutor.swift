@@ -961,12 +961,6 @@ public final class ActionExecutor {
         )
     }
 
-    private static let highRiskLabelKeywords = [
-        "发送", "确认", "允许", "删除", "彻底删除", "清空", "销毁", "卸载",
-        "付款", "支付", "转账", "确认付款", "立即支付", "下单", "结算",
-        "send", "confirm", "allow", "delete", "remove", "erase", "uninstall", "pay", "payment", "purchase", "transfer", "checkout",
-    ]
-
     public static func highRiskReason(
         for action: AssistantAction,
         elementMap: SoMElementMap = .empty
@@ -981,7 +975,7 @@ public final class ActionExecutor {
                 return "高危点击 · \(summary)"
             }
             if let label = elementMap.element(for: id)?.label,
-               isHighRiskLabel(label)
+               ExecutionSafetyPolicy.isHighRiskButtonLabel(label)
             {
                 return "高危操作 · \(summary)"
             }
@@ -1034,6 +1028,11 @@ public final class ActionExecutor {
         clipboardText: String? = nil
     ) -> String? {
         let base = highRiskReason(for: action, elementMap: elementMap)
+            ?? ExecutionSafetyPolicy.contextualButtonRisk(
+                action,
+                elementMap: elementMap,
+                windowTitle: window?.title
+            )
             ?? ExecutionSafetyPolicy.terminalOrPasteRisk(
                 action,
                 bundle: window?.bundle ?? fallbackBundle,
@@ -1600,12 +1599,6 @@ public final class ActionExecutor {
 
     private func defaultCaptionAnchor(on display: DisplayBounds) -> CGPoint {
         CoordinateMapper.normalizedToOverlayLocal(NormalizedPoint(x: 500, y: 80), on: display)
-    }
-
-    private static func isHighRiskLabel(_ label: String) -> Bool {
-        let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return false }
-        return highRiskLabelKeywords.contains { lower.contains($0) }
     }
 
     private static func formatHotkey(key: String, modifiers: [KeyModifier]) -> String {

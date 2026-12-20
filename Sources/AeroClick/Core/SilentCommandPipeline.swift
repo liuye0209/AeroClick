@@ -146,6 +146,7 @@ public final class SilentCommandPipeline {
     public static let defaultHUDDurationSeconds: Double = 1.5
     public static let failureHUDDurationSeconds: Double = 2.5
     public static let defaultTapMaxRecordingDuration: Duration = .seconds(30)
+    public static let defaultNoSpeechTimeoutSeconds: Double = 6.0
 
     private let recorder: any VoiceRecorder
     private let sttProvider: any STTProvider
@@ -231,6 +232,8 @@ public final class SilentCommandPipeline {
     private let triggerMode: VoiceTriggerMode
     private let tapMaxRecordingDuration: Duration?
     private let tapTimerSleep: @Sendable (Duration) async throws -> Void
+    private let noSpeechTimeoutSeconds: Double
+    private let noSpeechTimerSleep: @Sendable (Duration) async throws -> Void
     private var endpoint: RecordingEndpoint?
     private var tapMaxDurationTask: Task<Void, Never>?
     private var isRecording = false {
@@ -338,7 +341,9 @@ public final class SilentCommandPipeline {
         },
         nowProvider: @escaping @Sendable () -> Date = Date.init,
         tapMaxRecordingDuration: Duration? = nil,
-        tapTimerSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        tapTimerSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        noSpeechTimeoutSeconds: Double = SilentCommandPipeline.defaultNoSpeechTimeoutSeconds,
+        noSpeechTimerSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.recorder = recorder
         self.sttProvider = sttProvider
@@ -348,6 +353,8 @@ public final class SilentCommandPipeline {
         self.triggerMode = triggerMode
         self.tapMaxRecordingDuration = tapMaxRecordingDuration
         self.tapTimerSleep = tapTimerSleep
+        self.noSpeechTimeoutSeconds = noSpeechTimeoutSeconds
+        self.noSpeechTimerSleep = noSpeechTimerSleep
         self.hud = hud
         self.stateMachine = AssistantStateMachine(phase: .idle, safetyMode: safetyMode)
         self.recipeCache = recipeCache
@@ -500,9 +507,22 @@ public final class SilentCommandPipeline {
         }
 
         let turn = activeTurnID
-        let endpoint = RecordingEndpoint(mode: triggerMode, maxBytes: recorder.maxPCMBytes) { [weak self] in
+        let endpoint = RecordingEndpoint(
+            mode: triggerMode,
+            maxBytes: recorder.maxPCMBytes,
+            noSpeechTimeoutSeconds: noSpeechTimeoutSeconds,
+            noSpeechSleep: noSpeechTimerSleep,
+            enableMaxDurationTimer: triggerMode != .tapToTalk
+        ) { [weak self] reason in
             guard let self, self.activeTurnID == turn else { return }
-            self.endListeningAndExecute()
+            switch reason {
+            case .noSpeechTimeout:
+                self.handleNoSpeechTimeout(turnID: turn)
+            case .speechEnded, .maxDuration, .manualStop:
+                self.endListeningAndExecute()
+            case .escapeCancelled:
+                break
+            }
         }
         self.endpoint = endpoint
         recorder.setPCMChunkHandler { chunk in
@@ -562,6 +582,23 @@ public final class SilentCommandPipeline {
         stateMachine.resetToIdle()
         hud.clear()
         notifyActivityChanged()
+    }
+
+    /// Cancels tap-to-talk capture cleanly when no speech onset occurred within the VAD timeout.
+    private func handleNoSpeechTimeout(turnID: UUID) {
+        guard isRecording, activeTurnID == turnID else { return }
+        isRecording = false
+        recorder.setPCMChunkHandler(nil)
+        activeLiveAudioPump?.cancel()
+        activeLiveAudioPump = nil
+        let start = ContinuousClock.now
+        latency.publish(start: start)
+        _ = recorder.stopRecording()
+        latency.record("audioStopMs", since: start)
+        latency.finish("noSpeechTimeout")
+        stateMachine.resetToIdle()
+        notifyActivityChanged()
+        hud.showStatus("未检测到语音，已取消", durationSeconds: Self.defaultHUDDurationSeconds)
     }
 
     /// Triggered on Push-to-Talk release. Immediately stops capture, frees PCM buffers,

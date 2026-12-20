@@ -2458,4 +2458,346 @@ extension SilentCommandPipelineTests {
         #expect(secretInputRisk.contains("***"))
         #expect(!secretInputRisk.contains("sk-supersecret123456"))
     }
+
+    @MainActor @Test func vadNoSpeechTimeoutAbortsWithoutSTTOrPlanner() async throws {
+        final class ControlledTimerGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuations: [CheckedContinuation<Void, any Error>] = []
+            private(set) var scheduledDurations: [Duration] = []
+
+            func wait(for duration: Duration) async throws {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                        lock.withLock {
+                            scheduledDurations.append(duration)
+                            if Task.isCancelled {
+                                cont.resume(throwing: CancellationError())
+                            } else {
+                                continuations.append(cont)
+                            }
+                        }
+                    }
+                } onCancel: {
+                    let pending = lock.withLock { () -> [CheckedContinuation<Void, any Error>] in
+                        let all = continuations
+                        continuations.removeAll()
+                        return all
+                    }
+                    for c in pending { c.resume(throwing: CancellationError()) }
+                }
+            }
+
+            func fireOldest() {
+                let next: CheckedContinuation<Void, any Error>? = lock.withLock {
+                    guard !continuations.isEmpty else { return nil }
+                    return continuations.removeFirst()
+                }
+                next?.resume()
+            }
+
+            func waitForScheduledCount(_ expected: Int) async throws {
+                let deadline = ContinuousClock.now + .seconds(1)
+                while lock.withLock({ scheduledDurations.count }) < expected && ContinuousClock.now < deadline {
+                    await Task.yield()
+                }
+                try #require(lock.withLock { scheduledDurations.count } >= expected)
+            }
+        }
+
+        final class SpyLiveSession: LiveSTTSession, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _cancelCount = 0
+            private var _finishCount = 0
+            var cancelCount: Int { lock.withLock { _cancelCount } }
+            var finishCount: Int { lock.withLock { _finishCount } }
+            func sendPCMChunk(_ pcmData: Data) async {}
+            func finish() async throws -> STTResult {
+                lock.withLock { _finishCount += 1 }
+                return STTResult(text: "幻觉", detectedLanguage: .zh, provider: .cloudGeminiLive)
+            }
+            func cancel() async { lock.withLock { _cancelCount += 1 } }
+        }
+
+        struct SpyLiveProvider: LiveSTTProvider {
+            let session: SpyLiveSession
+            func startSession() async throws -> any LiveSTTSession { session }
+        }
+
+        // Subcase A: 6.0s of continuous silent PCM triggers .noSpeechTimeout with 0 STT, 0 Planner, cancelled live session & 30s timer.
+        let maxGateA = ControlledTimerGate()
+        let noSpeechGateA = ControlledTimerGate()
+        let recA = PipelineMockRecorder()
+        let sttA = PipelineMockSTT(transcript: "不应调用")
+        let llmA = PipelineMockLLM(responses: [[.openApp(nameOrBundleId: "微信")]])
+        let hudA = MockSilentHUD()
+        let liveSessionA = SpyLiveSession()
+        let pipelineA = SilentCommandPipeline(
+            recorder: recA, sttProvider: sttA, liveSTTProvider: SpyLiveProvider(session: liveSessionA),
+            aiProvider: llmA,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: PipelineMockInputDriver()),
+            hud: hudA, triggerMode: .tapToTalk, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true },
+            tapTimerSleep: { try await maxGateA.wait(for: $0) },
+            noSpeechTimeoutSeconds: 6.0,
+            noSpeechTimerSleep: { try await noSpeechGateA.wait(for: $0) }
+        )
+        let (doneA, sinkA) = AsyncStream<Void>.makeStream()
+        pipelineA.onActivityChanged = { activity in if activity == .idle { sinkA.finish() } }
+        pipelineA.beginListening()
+        try await maxGateA.waitForScheduledCount(1)
+        try await noSpeechGateA.waitForScheduledCount(1)
+        #expect(pipelineA.hasActiveTapMaxDurationTimer)
+        let sendPCMA = try #require(recA.pcm)
+        // 5.0s silence does not trigger yet.
+        sendPCMA(Data(repeating: 0, count: 160_000))
+        await Task.yield()
+        #expect(pipelineA.currentTriggerActivity == .listening)
+        // Additional 1.0s reaches 6.0s -> triggers .noSpeechTimeout.
+        sendPCMA(Data(repeating: 0, count: 32_000))
+        for await _ in doneA {}
+        #expect(await sttA.callCount == 0)
+        #expect(await llmA.callCount == 0)
+        #expect(liveSessionA.finishCount == 0)
+        #expect(pipelineA.currentTriggerActivity == .idle)
+        #expect(pipelineA.stateMachine.phase == .idle)
+        #expect(!pipelineA.hasActiveTapMaxDurationTimer)
+        #expect(recA.stopCount == 1)
+        #expect(hudA.entries.last?.text == "未检测到语音，已取消")
+
+        // Subcase B: Zero-frame mic stall is caught by injectable no-speech clock fallback.
+        let maxGateB = ControlledTimerGate()
+        let noSpeechGateB = ControlledTimerGate()
+        let recB = PipelineMockRecorder()
+        let sttB = PipelineMockSTT(transcript: "不应调用")
+        let llmB = PipelineMockLLM(responses: [])
+        let hudB = MockSilentHUD()
+        let pipelineB = SilentCommandPipeline(
+            recorder: recB, sttProvider: sttB, aiProvider: llmB,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: PipelineMockInputDriver()),
+            hud: hudB, triggerMode: .tapToTalk, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true },
+            tapTimerSleep: { try await maxGateB.wait(for: $0) },
+            noSpeechTimeoutSeconds: 6.0,
+            noSpeechTimerSleep: { try await noSpeechGateB.wait(for: $0) }
+        )
+        let (doneB, sinkB) = AsyncStream<Void>.makeStream()
+        pipelineB.onActivityChanged = { activity in if activity == .idle { sinkB.finish() } }
+        pipelineB.beginListening()
+        try await noSpeechGateB.waitForScheduledCount(1)
+        #expect(noSpeechGateB.scheduledDurations == [.seconds(6)])
+        noSpeechGateB.fireOldest()
+        for await _ in doneB {}
+        #expect(await sttB.callCount == 0)
+        #expect(await llmB.callCount == 0)
+        #expect(pipelineB.currentTriggerActivity == .idle)
+        #expect(!pipelineB.hasActiveTapMaxDurationTimer)
+        #expect(hudB.entries.last?.text == "未检测到语音，已取消")
+    }
+
+    @MainActor @Test func speechOnsetDisarmsNoSpeechTimeoutAndSettlementIsIdempotent() async throws {
+        final class ControlledTimerGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuations: [CheckedContinuation<Void, any Error>] = []
+            private(set) var scheduledCount = 0
+
+            func wait(for _: Duration) async throws {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                        lock.withLock {
+                            scheduledCount += 1
+                            if Task.isCancelled {
+                                cont.resume(throwing: CancellationError())
+                            } else {
+                                continuations.append(cont)
+                            }
+                        }
+                    }
+                } onCancel: {
+                    let pending = lock.withLock { () -> [CheckedContinuation<Void, any Error>] in
+                        let all = continuations
+                        continuations.removeAll()
+                        return all
+                    }
+                    for c in pending { c.resume(throwing: CancellationError()) }
+                }
+            }
+
+            func fireAll() {
+                let pending = lock.withLock { () -> [CheckedContinuation<Void, any Error>] in
+                    let all = continuations
+                    continuations.removeAll()
+                    return all
+                }
+                for c in pending { c.resume() }
+            }
+
+            func waitForScheduled() async throws {
+                let deadline = ContinuousClock.now + .seconds(1)
+                while lock.withLock({ scheduledCount }) < 1 && ContinuousClock.now < deadline {
+                    await Task.yield()
+                }
+                try #require(lock.withLock { scheduledCount } >= 1)
+            }
+        }
+
+        // Case 1: 4.0s silence -> speech onset -> 1.2s trailing silence -> disarms no-speech timeout and submits STT once.
+        let maxGate1 = ControlledTimerGate()
+        let noSpeechGate1 = ControlledTimerGate()
+        let rec1 = PipelineMockRecorder()
+        let stt1 = PipelineMockSTT(transcript: "打开微信")
+        let launcher1 = PipelineMockLauncher()
+        let hud1 = MockSilentHUD()
+        let p1 = SilentCommandPipeline(
+            recorder: rec1, sttProvider: stt1, aiProvider: PipelineMockLLM(responses: []),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), appLauncher: launcher1),
+            hud: hud1, triggerMode: .tapToTalk, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true },
+            tapTimerSleep: { try await maxGate1.wait(for: $0) },
+            noSpeechTimeoutSeconds: 6.0,
+            noSpeechTimerSleep: { try await noSpeechGate1.wait(for: $0) }
+        )
+        let (done1, sink1) = AsyncStream<Void>.makeStream()
+        p1.onActivityChanged = { activity in if activity == .idle { sink1.finish() } }
+        p1.beginListening()
+        try await noSpeechGate1.waitForScheduled()
+        let send1 = try #require(rec1.pcm)
+        // 4.0s initial silence (128_000 bytes).
+        send1(Data(repeating: 0, count: 128_000))
+        // Valid speech frames (0.2s = 6_400 bytes, high amplitude) -> permanently disarms no-speech timeout.
+        send1(Data(repeating: 0x12, count: 6_400))
+        // Even if the no-speech gate tries to fire after speech onset, it must be ignored.
+        noSpeechGate1.fireAll()
+        // 1.2s trailing silence (38_400 bytes) triggers normal speech endpoint.
+        send1(Data(repeating: 0, count: 38_400))
+        for await _ in done1 {}
+        #expect(await stt1.callCount == 1)
+        #expect(launcher1.openedApps == ["微信"])
+        #expect(!hud1.entries.contains { $0.text == "未检测到语音，已取消" })
+
+        // Case 2: Manual stop at 3.0s and Esc at 3.0s each settle cleanly with no duplicate callbacks.
+        let noSpeechGate2 = ControlledTimerGate()
+        let rec2 = PipelineMockRecorder()
+        let stt2 = PipelineMockSTT(transcript: "打开微信")
+        let p2 = SilentCommandPipeline(
+            recorder: rec2, sttProvider: stt2, aiProvider: PipelineMockLLM(responses: []),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), appLauncher: PipelineMockLauncher()),
+            hud: MockSilentHUD(), triggerMode: .tapToTalk, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true },
+            tapTimerSleep: { try await ControlledTimerGate().wait(for: $0) },
+            noSpeechTimeoutSeconds: 6.0,
+            noSpeechTimerSleep: { try await noSpeechGate2.wait(for: $0) }
+        )
+        p2.beginListening()
+        try await noSpeechGate2.waitForScheduled()
+        rec2.pcm?(Data(repeating: 0, count: 96_000)) // 3.0s
+        await p2.endListeningAndExecute()?.value
+        noSpeechGate2.fireAll()
+        #expect(rec2.stopCount == 1)
+        #expect(await stt2.callCount == 1)
+
+        // Esc at 3.0s cancels with 0 STT and disarms no-speech timeout.
+        let noSpeechGate3 = ControlledTimerGate()
+        let rec3 = PipelineMockRecorder()
+        let stt3 = PipelineMockSTT(transcript: "打开微信")
+        let p3 = SilentCommandPipeline(
+            recorder: rec3, sttProvider: stt3, aiProvider: PipelineMockLLM(responses: []),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), appLauncher: PipelineMockLauncher()),
+            hud: MockSilentHUD(), triggerMode: .tapToTalk, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true },
+            tapTimerSleep: { try await ControlledTimerGate().wait(for: $0) },
+            noSpeechTimeoutSeconds: 6.0,
+            noSpeechTimerSleep: { try await noSpeechGate3.wait(for: $0) }
+        )
+        p3.beginListening()
+        try await noSpeechGate3.waitForScheduled()
+        rec3.pcm?(Data(repeating: 0, count: 96_000)) // 3.0s
+        #expect(p3.handleEscapeKey())
+        noSpeechGate3.fireAll()
+        #expect(rec3.stopCount == 1)
+        #expect(await stt3.callCount == 0)
+
+        // Case 3: Direct RecordingEndpoint race between .noSpeechTimeout and manual stop settles at most once.
+        var reasons: [RecordingEndReason] = []
+        let raceGate = ControlledTimerGate()
+        let endpoint = RecordingEndpoint(
+            mode: .tapToTalk,
+            maxBytes: 960_000,
+            noSpeechTimeoutSeconds: 6.0,
+            noSpeechSleep: { try await raceGate.wait(for: $0) },
+            enableMaxDurationTimer: false
+        ) { reason in
+            reasons.append(reason)
+        }
+        try await raceGate.waitForScheduled()
+        endpoint.consume(Data(repeating: 0, count: 192_000)) // triggers .noSpeechTimeout
+        let secondAccepted = endpoint.settleManually(.manualStop)
+        raceGate.fireAll()
+        await Task.yield()
+        await Task.yield()
+        #expect(!secondAccepted)
+        #expect(reasons == [.noSpeechTimeout])
+    }
+
+    @MainActor @Test func highRiskButtonLexiconTieringNegationAndBypassGuards() {
+        func mapWithLabel(_ label: String) -> SoMElementMap {
+            let element = SoMElement(
+                id: 1, kind: .btn, label: label, source: .ax,
+                axFrame: .zero, axCenter: .zero,
+                normalizedFrame: NormalizedRect(x: 0, y: 0, width: 1, height: 1),
+                normalizedCenter: NormalizedPoint(x: 0, y: 0)
+            )
+            return SoMElementMap(elements: [element])
+        }
+
+        // Must confirm unconditionally (Tier A + normalization + destructive bypass guards).
+        let mustConfirm = [
+            "提交", "同意并继续", "Submit →", "Approve", "Place Order",
+            "不保存并删除", "取消并清空", "Don't save and delete",
+            "批准", "授权", "允许", "发布", "发表", "确认提交", "确认发送",
+            "确认支付", "立即下单", "卸载", "清空", "格式化",
+            "Authorize...", "Consent ->", "Publish", "Checkout", "Uninstall", "Erase", "Wipe", "Format",
+            "发送", "删除", "付款", "支付", "转账", "结算", "Send", "Delete", "Remove", "Pay", "Purchase", "Transfer",
+        ]
+        for label in mustConfirm {
+            let reason = ActionExecutor.highRiskReason(for: .clickElement(id: 1), elementMap: mapWithLabel(label))
+            #expect(reason != nil, "Expected confirmation for '\(label)'")
+            #expect(reason?.contains("点击元素 [1]") == true, "Expected redacted actionSummary for '\(label)'")
+        }
+
+        // Must NOT false-positive in ordinary context (Tier B navigation, English word boundaries, safe negation).
+        let mustNotConfirm = [
+            "确定", "确认", "继续", "OK", "Confirm", "Continue", "Accept", "Yes",
+            "Display", "Postpone", "Descending",
+            "不同意", "取消提交", "Disagree", "Decline", "Don't submit", "Do not send", "暂不授权", "拒绝允许",
+        ]
+        let ordinaryWindow = ConfirmationWindow(makeSamplePerception(title: "Preset Viewer", frameHash: 1, bundle: "com.apple.Safari"))
+        for label in mustNotConfirm {
+            let map = mapWithLabel(label)
+            #expect(ActionExecutor.highRiskReason(for: .clickElement(id: 1), elementMap: map) == nil,
+                    "Unexpected Tier A confirmation for '\(label)'")
+            #expect(ActionExecutor.confirmationReason(for: .clickElement(id: 1), elementMap: map, window: ordinaryWindow) == nil,
+                    "Unexpected contextual confirmation for '\(label)' in ordinary window")
+        }
+
+        // Tier B buttons upgrade to confirmation when window/dialog title indicates high-risk context.
+        let riskyContexts = [
+            "删除项目", "移除成员", "覆盖原文件", "重置设置", "支付订单", "购买会员", "永久注销", "权限授权",
+            "Delete Account", "Remove Access", "Overwrite File", "Reset Defaults", "Permanently Remove", "Payment Checkout", "Revoke Token",
+        ]
+        for title in riskyContexts {
+            let window = ConfirmationWindow(makeSamplePerception(title: title, frameHash: 1, bundle: "com.apple.Safari"))
+            for label in ["确定", "确认", "继续", "Confirm", "Continue", "OK", "Accept", "Yes"] {
+                let reason = ActionExecutor.confirmationReason(for: .clickElement(id: 1), elementMap: mapWithLabel(label), window: window)
+                #expect(reason != nil, "Expected Tier B upgrade for '\(label)' in window '\(title)'")
+            }
+            // Safe negation without destructive words stays exempted even inside risky dialog.
+            #expect(ActionExecutor.confirmationReason(for: .clickElement(id: 1), elementMap: mapWithLabel("取消"), window: window) == nil)
+            #expect(ActionExecutor.confirmationReason(for: .clickElement(id: 1), elementMap: mapWithLabel("不同意"), window: window) == nil)
+        }
+    }
 }

@@ -76,16 +76,19 @@ public struct RightOptionStateMachine: Sendable, Equatable {
 
     public static let defaultHoldConfirmNanoseconds: UInt64 = 180_000_000 // 180 ms
     public static let defaultTapDebounceNanoseconds: UInt64 = 250_000_000 // 250 ms
+    public static let defaultMaxTapHoldNanoseconds: UInt64 = 400_000_000 // 400 ms
     public static let fallbackKeyCodeDefaultsKey = "aeroclick.fallbackPTTKeyCode"
 
     private let mode: VoiceTriggerMode
     public let triggerKeyCode: UInt16
     public let tapDebounceNanoseconds: UInt64
+    public let maxTapHoldNanoseconds: UInt64
     public private(set) var activity: TriggerPipelineActivity = .idle
     public private(set) var isHoldingTrigger = false
     public private(set) var isHoldDirty = false
     public private(set) var isHoldConfirmedListening = false
     public private(set) var activeHoldToken: UInt64 = 0
+    public private(set) var pressedAtNanoseconds: UInt64?
     private var lastTapEmittedUptimeNanoseconds: UInt64?
     private var downKeys: Set<UInt16> = []
     private var heldConfirmations: Set<UInt16> = []
@@ -93,11 +96,13 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     public init(
         triggerKeyCode: UInt16 = RightOptionStateMachine.rightOptionKeyCode,
         mode: VoiceTriggerMode = .pushToTalk,
-        tapDebounceNanoseconds: UInt64 = RightOptionStateMachine.defaultTapDebounceNanoseconds
+        tapDebounceNanoseconds: UInt64 = RightOptionStateMachine.defaultTapDebounceNanoseconds,
+        maxTapHoldNanoseconds: UInt64 = RightOptionStateMachine.defaultMaxTapHoldNanoseconds
     ) {
         self.mode = mode
         self.triggerKeyCode = triggerKeyCode
         self.tapDebounceNanoseconds = tapDebounceNanoseconds
+        self.maxTapHoldNanoseconds = maxTapHoldNanoseconds
     }
 
     public static func resolvedTriggerKeyCode(defaults: UserDefaults = .standard) -> UInt16 {
@@ -116,6 +121,9 @@ public struct RightOptionStateMachine: Sendable, Equatable {
 
     public mutating func setActivity(_ newActivity: TriggerPipelineActivity) {
         activity = newActivity
+        if newActivity == .busy || newActivity == .confirming {
+            pressedAtNanoseconds = nil
+        }
         if newActivity == .idle { clearHeldConfirmations() }
         if newActivity == .idle && !isHoldingTrigger {
             isHoldConfirmedListening = false
@@ -153,7 +161,9 @@ public struct RightOptionStateMachine: Sendable, Equatable {
 
             if !isHoldingTrigger {
                 isHoldingTrigger = true
-                isHoldDirty = mode == .tapToTalk && !downKeys.isEmpty
+                let dirty = mode == .tapToTalk && !downKeys.isEmpty
+                isHoldDirty = dirty
+                pressedAtNanoseconds = (mode == .tapToTalk && !dirty) ? uptimeNanoseconds : nil
                 isHoldConfirmedListening = false
                 activeHoldToken &+= 1
                 return RightOptionTransition(
@@ -174,13 +184,19 @@ public struct RightOptionStateMachine: Sendable, Equatable {
 
         let wasConfirmed = isHoldConfirmedListening
         let wasDirty = isHoldDirty
+        let pressedAt = pressedAtNanoseconds
         isHoldingTrigger = false
         isHoldDirty = false
         isHoldConfirmedListening = false
+        pressedAtNanoseconds = nil
         activeHoldToken &+= 1
 
-        if mode == .tapToTalk, !wasDirty, keyCode == triggerKeyCode {
-            guard activity == .idle || activity == .listening else {
+        if mode == .tapToTalk, !wasDirty, !otherModDown, keyCode == triggerKeyCode {
+            guard activity == .idle || activity == .listening, let pressedAt else {
+                return .passthrough
+            }
+            let held = uptimeNanoseconds >= pressedAt ? uptimeNanoseconds - pressedAt : 0
+            guard held <= maxTapHoldNanoseconds else {
                 return .passthrough
             }
             if let last = lastTapEmittedUptimeNanoseconds,
@@ -237,6 +253,7 @@ public struct RightOptionStateMachine: Sendable, Equatable {
                 if isHoldingTrigger {
                     isHoldDirty = true
                     isHoldConfirmedListening = false
+                    pressedAtNanoseconds = nil
                     activeHoldToken &+= 1
                 }
                 return RightOptionTransition(
@@ -261,6 +278,7 @@ public struct RightOptionStateMachine: Sendable, Equatable {
                 | CGEventFlags.maskShift.rawValue
             let hasModifiers = (rawFlags & modifierMask) != 0
             if !hasModifiers && heldConfirmations.contains(keyCode) {
+                if isHoldingTrigger { pressedAtNanoseconds = nil }
                 return .swallowed
             }
             if activity == .confirming && !hasModifiers && !isHoldingTrigger {
@@ -300,6 +318,7 @@ public struct RightOptionStateMachine: Sendable, Equatable {
         let wasConfirmed = isHoldConfirmedListening
         isHoldDirty = true
         isHoldConfirmedListening = false
+        pressedAtNanoseconds = nil
         activeHoldToken &+= 1
         return RightOptionTransition(
             shouldSwallow: false,
