@@ -386,18 +386,9 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
 
         let trigger = RightOptionEventTapController(triggerKeyCode: triggerKeyCode, mode: config.voice.triggerMode) { [weak commandPipeline, weak overlay] event in
             Task { @MainActor in
-                switch event {
-                case .beginListening:
-                    commandPipeline?.beginListening()
-                case .endListening:
-                    commandPipeline?.endListeningAndExecute()
-                case .cancelHold:
-                    commandPipeline?.cancelListeningWithoutExecution()
-                case .escapePressed:
-                    _ = commandPipeline?.handleEscapeKey()
+                commandPipeline?.handleRightOptionEvent(event)
+                if event == .escapePressed {
                     overlay?.clearAll()
-                case .returnPressed:
-                    _ = commandPipeline?.handleReturnKey()
                 }
             }
         }

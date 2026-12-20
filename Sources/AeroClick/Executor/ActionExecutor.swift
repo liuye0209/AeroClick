@@ -620,6 +620,8 @@ public struct CGEventInputDriver: SystemInputDriver {
 final class ExecutionProgress {
     var expectedCursor: CGPoint?
     var window: ConfirmationWindow?
+    var missingFrameHash = false
+    var isCrossApp = false
     var completed = 0
     var nextStep: ((Int, AssistantAction) -> Void)?
     var onCompleted: ((Int, AssistantAction) -> Void)?
@@ -640,6 +642,7 @@ public final class ActionExecutor {
     private let ocrScanner: (any LocalOCRScanner)?
     private let foregroundProbe: (any ForegroundAppProbing)?
     private let mouseLocationProvider: (any MouseLocationProviding)?
+    private let clipboardTextProvider: @MainActor () -> String?
     public private(set) var currentElementMap: SoMElementMap
 
     public init(
@@ -651,6 +654,7 @@ public final class ActionExecutor {
         ocrScanner: (any LocalOCRScanner)? = nil,
         foregroundProbe: (any ForegroundAppProbing)? = nil,
         mouseLocationProvider: (any MouseLocationProviding)? = nil,
+        clipboardTextProvider: @escaping @MainActor () -> String? = { NSPasteboard.general.string(forType: .string) },
         elementMap: SoMElementMap = .empty
     ) {
         self.overlay = overlay
@@ -661,6 +665,7 @@ public final class ActionExecutor {
         self.ocrScanner = ocrScanner
         self.foregroundProbe = foregroundProbe
         self.mouseLocationProvider = mouseLocationProvider
+        self.clipboardTextProvider = clipboardTextProvider
         self.currentElementMap = elementMap
     }
 
@@ -967,55 +972,89 @@ public final class ActionExecutor {
         elementMap: SoMElementMap = .empty
     ) -> String? {
         if let risk = ExecutionSafetyPolicy.risk(action) { return risk }
+        let summary = ExecutionSafetyPolicy.actionSummary(for: action, elementMap: elementMap)
         switch action {
         case .appAdapter(.runShortcut):
-            return "运行快捷指令"
+            return "运行快捷指令 · \(summary)"
         case let .clickElement(id, _, highRisk):
             if highRisk {
-                return "High-risk click on element [\(id)]"
+                return "高危点击 · \(summary)"
             }
             if let label = elementMap.element(for: id)?.label,
                isHighRiskLabel(label)
             {
-                return "High-risk action: \(label)"
+                return "高危操作 · \(summary)"
             }
             return nil
         case let .click(_, _, highRisk):
-            return highRisk ? "High-risk click requested" : nil
+            return highRisk ? "高危点击 · \(summary)" : nil
         case let .doubleClick(_, highRisk):
-            return highRisk ? "High-risk double-click requested" : nil
+            return highRisk ? "高危双击 · \(summary)" : nil
         case let .clickAtPointer(_, _, highRisk):
-            return highRisk ? "High-risk click at pointer requested" : nil
+            return highRisk ? "高危指针点击 · \(summary)" : nil
         case let .typeText(_, highRisk):
-            return highRisk ? "High-risk text input requested" : nil
+            return highRisk ? "高危输入 · \(summary)" : nil
         case let .hotkey(key, modifiers, highRisk):
             let normalizedKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let modSet = Set(modifiers)
             if highRisk {
-                return "High-risk hotkey (\(formatHotkey(key: key, modifiers: modifiers)))"
+                return "高危按键 · \(summary)"
             }
             if modSet.contains(.command) {
                 if normalizedKey == "q" {
-                    return "Quit application (\(formatHotkey(key: key, modifiers: modifiers)))"
+                    return "退出应用 · \(summary)"
                 }
                 if normalizedKey == "w" {
-                    return "Close window/tab (\(formatHotkey(key: key, modifiers: modifiers)))"
+                    return "关闭窗口/标签 · \(summary)"
                 }
                 if normalizedKey == "delete" || normalizedKey == "backspace" || normalizedKey == "forwarddelete" {
-                    return "Delete item (\(formatHotkey(key: key, modifiers: modifiers)))"
+                    return "删除项目 · \(summary)"
                 }
                 if modSet.contains(.option) && (normalizedKey == "esc" || normalizedKey == "escape") {
-                    return "Force Quit (\(formatHotkey(key: key, modifiers: modifiers)))"
+                    return "强制退出 · \(summary)"
                 }
             }
             return nil
-        case let .shortcut(shortcut, _, _, highRisk):
+        case let .shortcut(_, _, _, highRisk):
             guard highRisk else { return nil }
-            let binding = shortcut.keyBinding
-            return "High-risk shortcut (\(formatHotkey(key: binding.key, modifiers: binding.modifiers)))"
+            return "高危快捷键 · \(summary)"
         default:
             return nil
         }
+    }
+
+    static func confirmationReason(
+        for action: AssistantAction,
+        elementMap: SoMElementMap = .empty,
+        window: ConfirmationWindow? = nil,
+        fallbackBundle: String? = nil,
+        fallbackAppName: String? = nil,
+        missingFrameHash: Bool = false,
+        isCrossApp: Bool = false,
+        clipboardText: String? = nil
+    ) -> String? {
+        let base = highRiskReason(for: action, elementMap: elementMap)
+            ?? ExecutionSafetyPolicy.terminalOrPasteRisk(
+                action,
+                bundle: window?.bundle ?? fallbackBundle,
+                appName: window?.app ?? fallbackAppName,
+                windowTitle: window?.title,
+                clipboardText: clipboardText,
+                crossApp: isCrossApp,
+                elementMap: elementMap
+            )
+        if missingFrameHash, ExecutionSafetyPolicy.isClickOrInputAction(action) {
+            if let base {
+                return base.contains("当前画面指纹缺失") ? base : "\(base)（当前画面指纹缺失）"
+            }
+            let summary = ExecutionSafetyPolicy.actionSummary(
+                for: action,
+                elementMap: elementMap,
+                clipboardText: clipboardText
+            )
+            return "当前画面指纹缺失 · \(summary)"
+        }
+        return base
     }
 
     public func execute(
@@ -1083,10 +1122,20 @@ public final class ActionExecutor {
                 throw ActionExecutionError.safeModeActive(safeReason)
             }
 
+            let clipboardText = ExecutionSafetyPolicy.isPasteAction(action) ? clipboardTextProvider() : nil
+            let frontmost = progress.window == nil ? NSWorkspace.shared.frontmostApplication : nil
             if stateMachine.safetyMode == .execute,
                !(index == 0 && confirmFirstAction),
-               let reason = Self.highRiskReason(for: action, elementMap: currentElementMap)
-                ?? ExecutionSafetyPolicy.terminalRisk(action, bundle: progress.window?.bundle ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+               let reason = Self.confirmationReason(
+                for: action,
+                elementMap: currentElementMap,
+                window: progress.window,
+                fallbackBundle: frontmost?.bundleIdentifier,
+                fallbackAppName: frontmost?.localizedName,
+                missingFrameHash: progress.missingFrameHash,
+                isCrossApp: progress.isCrossApp,
+                clipboardText: clipboardText
+               )
             {
                 try transitionToConfirming(&stateMachine)
                 let anchor = defaultCaptionAnchor(on: display)

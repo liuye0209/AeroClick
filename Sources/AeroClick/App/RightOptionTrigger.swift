@@ -75,21 +75,29 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     public static let leftCommandDeviceFlag: UInt64 = 0x0000_0008   // NX_DEVICELCMDKEYMASK
 
     public static let defaultHoldConfirmNanoseconds: UInt64 = 180_000_000 // 180 ms
+    public static let defaultTapDebounceNanoseconds: UInt64 = 250_000_000 // 250 ms
     public static let fallbackKeyCodeDefaultsKey = "aeroclick.fallbackPTTKeyCode"
 
     private let mode: VoiceTriggerMode
     public let triggerKeyCode: UInt16
+    public let tapDebounceNanoseconds: UInt64
     public private(set) var activity: TriggerPipelineActivity = .idle
     public private(set) var isHoldingTrigger = false
     public private(set) var isHoldDirty = false
     public private(set) var isHoldConfirmedListening = false
     public private(set) var activeHoldToken: UInt64 = 0
+    private var lastTapEmittedUptimeNanoseconds: UInt64?
     private var downKeys: Set<UInt16> = []
     private var heldConfirmations: Set<UInt16> = []
 
-    public init(triggerKeyCode: UInt16 = RightOptionStateMachine.rightOptionKeyCode, mode: VoiceTriggerMode = .pushToTalk) {
+    public init(
+        triggerKeyCode: UInt16 = RightOptionStateMachine.rightOptionKeyCode,
+        mode: VoiceTriggerMode = .pushToTalk,
+        tapDebounceNanoseconds: UInt64 = RightOptionStateMachine.defaultTapDebounceNanoseconds
+    ) {
         self.mode = mode
         self.triggerKeyCode = triggerKeyCode
+        self.tapDebounceNanoseconds = tapDebounceNanoseconds
     }
 
     public static func resolvedTriggerKeyCode(defaults: UserDefaults = .standard) -> UInt16 {
@@ -114,7 +122,11 @@ public struct RightOptionStateMachine: Sendable, Equatable {
         }
     }
 
-    public mutating func handleFlagsChanged(keyCode: UInt16, rawFlags: UInt64) -> RightOptionTransition {
+    public mutating func handleFlagsChanged(
+        keyCode: UInt16,
+        rawFlags: UInt64,
+        uptimeNanoseconds: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> RightOptionTransition {
         let targetDown = isTriggerModifierDown(keyCode: keyCode, rawFlags: rawFlags)
         let otherModDown = hasDisallowedOtherModifier(keyCode: keyCode, rawFlags: rawFlags)
         let triggerGroupFlag: UInt64 = (triggerKeyCode == Self.rightCommandKeyCode)
@@ -126,6 +138,10 @@ public struct RightOptionStateMachine: Sendable, Equatable {
         }
 
         if targetDown {
+            // In tap-to-talk mode, ignore Right Option presses while busy or waiting for confirmation.
+            if mode == .tapToTalk && (activity == .busy || activity == .confirming) {
+                return .passthrough
+            }
             // Releasing another modifier must not turn a chord into a fresh tap.
             if mode == .tapToTalk && !isHoldingTrigger && keyCode != triggerKeyCode { return .passthrough }
             if otherModDown {
@@ -164,6 +180,16 @@ public struct RightOptionStateMachine: Sendable, Equatable {
         activeHoldToken &+= 1
 
         if mode == .tapToTalk, !wasDirty, keyCode == triggerKeyCode {
+            guard activity == .idle || activity == .listening else {
+                return .passthrough
+            }
+            if let last = lastTapEmittedUptimeNanoseconds,
+               uptimeNanoseconds >= last,
+               uptimeNanoseconds - last < tapDebounceNanoseconds
+            {
+                return .passthrough
+            }
+            lastTapEmittedUptimeNanoseconds = uptimeNanoseconds
             return RightOptionTransition(emittedEvent: activity == .listening ? .endListening : .beginListening)
         }
 
@@ -531,7 +557,12 @@ public final class RightOptionEventTapController: @unchecked Sendable {
             let next: RightOptionTransition
             switch type {
             case .flagsChanged:
-                let change = state.stateMachine.handleFlagsChanged(keyCode: keyCode, rawFlags: rawFlags)
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let change = state.stateMachine.handleFlagsChanged(
+                    keyCode: keyCode,
+                    rawFlags: rawFlags,
+                    uptimeNanoseconds: nowNs
+                )
                 next = mouseHeld && state.stateMachine.isHoldingTrigger ? state.stateMachine.handleMouseDown() : change
             case .keyDown:
                 next = state.stateMachine.handleKeyDown(keyCode: keyCode, rawFlags: rawFlags, isRepeat: isRepeat)

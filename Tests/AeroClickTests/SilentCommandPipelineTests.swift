@@ -339,10 +339,14 @@ struct SilentCommandPipelineTests {
             onMissingMicPermission: {}
         )
 
-        let result = await pipeline.executeTranscript("点那个蓝色图标")
+        let initial = await pipeline.executeTranscript("点那个蓝色图标")
         #expect(await visionCounter.count == 1)
         #expect(await llm.callCount == 2)
         #expect(await llm.receivedVisionFlags == [false, true])
+        if case .awaitingConfirmation = initial {} else {
+            Issue.record("Expected .awaitingConfirmation for nil frameHash click, got \(initial)")
+        }
+        let result = await pipeline.confirmPendingActions()
         #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
         if case let .llmExecuted(actionCount, usedVisionLook) = result {
             #expect(actionCount == 1)
@@ -642,7 +646,9 @@ struct SilentCommandPipelineTests {
     func p0GuideDuringShortcut() async throws {
         let pause = ExecutionPause()
         let driver = PipelineMockInputDriver(pause: pause)
-        let pipeline = executionPipeline([[.shortcut(.find, query: "late", submit: true)]], driver: driver)
+        let pipeline = executionPipeline([[.shortcut(.find, query: "late", submit: true)]], driver: driver) { _ in
+            self.makeSamplePerception(frameHash: 1)
+        }
         let turn = Task { await pipeline.executeTranscript("整理当前内容") }
         try await pause.waitForSuspension()
         pipeline.setSafetyMode(.guideOnly)
@@ -658,7 +664,9 @@ struct SilentCommandPipelineTests {
     func p0EscapeShortcut() async throws {
         let pause = ExecutionPause()
         let driver = PipelineMockInputDriver(pause: pause)
-        let pipeline = executionPipeline([[.shortcut(.find, query: "afterEsc", submit: true)]], driver: driver)
+        let pipeline = executionPipeline([[.shortcut(.find, query: "afterEsc", submit: true)]], driver: driver) { _ in
+            self.makeSamplePerception(frameHash: 1)
+        }
         pipeline.beginListening()
         let turn = try #require(pipeline.endListeningAndExecute())
         try await pause.waitForSuspension()
@@ -675,7 +683,9 @@ struct SilentCommandPipelineTests {
     func p0SafetyRevocation() async throws {
         let pause = ExecutionPause()
         let driver = PipelineMockInputDriver(pause: pause)
-        let pipeline = executionPipeline([[.shortcut(.find, query: "late", submit: true)]], driver: driver)
+        let pipeline = executionPipeline([[.shortcut(.find, query: "late", submit: true)]], driver: driver) { _ in
+            self.makeSamplePerception(frameHash: 1)
+        }
         let turn = Task { await pipeline.executeTranscript("整理当前内容") }
         try await pause.waitForSuspension()
         pipeline.enterSafeMode(reason: .perceptionFailed)
@@ -714,7 +724,15 @@ struct SilentCommandPipelineTests {
     func p0HeldReturn(code: UInt16) async {
         let driver = PipelineMockInputDriver()
         let risky = AssistantAction.typeText("risk", highRisk: true)
-        let pipeline = executionPipeline([[risky, risky]], driver: driver)
+        let recipe = CachedRecipe(key: RecipeKey(bundleIdentifier: "*", intent: "执行多步操作"), steps: [.action(risky), .action(risky)])
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: PipelineMockLLM(responses: []),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: MockSilentHUD(), recipeCache: RecipeCache(recipes: [recipe]), displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
+            visionLookProvider: { _, _ in nil }
+        )
         _ = await pipeline.executeTranscript("执行多步操作")
         var trigger = RightOptionStateMachine()
         for _ in 0..<2 {
@@ -743,12 +761,16 @@ struct SilentCommandPipelineTests {
     func twoRiskyActionsNeedTwoConfirmations() async throws {
         let risky = AssistantAction.typeText("risk", highRisk: true)
         let driver = PipelineMockInputDriver()
+        let recipe = CachedRecipe(
+            key: RecipeKey(bundleIdentifier: "*", intent: "执行多步操作"),
+            steps: [.action(risky), .action(.typeText("safe")), .action(risky)]
+        )
         let pipeline = SilentCommandPipeline(
             recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
-            aiProvider: PipelineMockLLM(responses: [[risky, .typeText("safe"), risky]]),
+            aiProvider: PipelineMockLLM(responses: []),
             actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
-            hud: MockSilentHUD(), displayProvider: { self.display },
-            perceptionProvider: { _ in self.makeSamplePerception() },
+            hud: MockSilentHUD(), recipeCache: RecipeCache(recipes: [recipe]), displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
             visionLookProvider: { _, _ in nil }
         )
         _ = await pipeline.executeTranscript("执行多步操作")
@@ -1404,7 +1426,7 @@ struct SilentCommandPipelineTests {
             actionExecutor: executor,
             hud: hud,
             displayProvider: { self.display },
-            perceptionProvider: { _ in self.makeSamplePerception() },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
             visionLookProvider: { _, _ in nil },
             micPermissionCheck: { true },
             onMissingMicPermission: {}
@@ -1533,6 +1555,7 @@ struct SilentCommandPipelineTests {
         #expect(await tracker.startCount == 1)
         #expect(await tracker.cancelledCount == 0)
         #expect(await llm.callCount == 1)
+        _ = await pipeline.confirmPendingActions()
         #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
         #expect(hud.entries.allSatisfy { !$0.text.contains("目标应用不存在") })
     }
@@ -1588,6 +1611,7 @@ struct SilentCommandPipelineTests {
         #expect(await tracker.startCount == 1)
         #expect(await tracker.cancelledCount == 0)
         #expect(await llm.callCount == 1)
+        _ = await pipeline.confirmPendingActions()
         #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
         #expect(hud.entries.allSatisfy { !$0.text.contains("目标应用不存在") })
     }
@@ -1959,5 +1983,479 @@ extension SilentCommandPipelineTests {
         #expect(recorder.stopCount == 1)
         #expect(launcher.openedApps == ["微信"])
         #expect(recorder.pcm == nil)
+    }
+
+    @MainActor @Test func nilFrameHashEnforcesFailClosedGuards() async throws {
+        // 1. Combo batching is forbidden when frameHash == nil; click/input downgrades to single-step confirmation mentioning missing frame hash.
+        let driver = PipelineMockInputDriver()
+        let hud = MockSilentHUD()
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: PipelineMockLLM(responses: [[.clickElement(id: 1), .typeText("second")]]),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: hud, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: nil, label: "搜索") },
+            visionLookProvider: { _, _ in nil }
+        )
+        let first = await pipeline.executeTranscript("搜一下内容")
+        #expect(driver.clickedPoints.isEmpty)
+        #expect(driver.typedTexts.isEmpty)
+        #expect(pipeline.stateMachine.phase == .confirming)
+        if case let .awaitingConfirmation(reason) = first {
+            #expect(reason.contains("当前画面指纹缺失"))
+        } else {
+            Issue.record("Expected .awaitingConfirmation for nil frameHash, got \(first)")
+        }
+        // Approving executes at most the single confirmed step (no combo second step).
+        _ = await pipeline.confirmPendingActions()
+        #expect(driver.clickedPoints.count == 1)
+        #expect(driver.typedTexts.isEmpty)
+
+        // 2. Return escalation still applies when frameHash == nil.
+        let returnDriver = PipelineMockInputDriver()
+        let returnPipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: PipelineMockLLM(responses: [[.hotkey(key: "return")]]),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: returnDriver),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: nil, label: "详情") },
+            visionLookProvider: { _, _ in nil }
+        )
+        let returnResult = await returnPipeline.executeTranscript("提交一下")
+        #expect(returnDriver.keys.isEmpty)
+        if case let .awaitingConfirmation(reason) = returnResult {
+            #expect(reason.contains("当前画面指纹缺失"))
+        } else {
+            Issue.record("Expected Return escalation confirmation under nil frameHash, got \(returnResult)")
+        }
+
+        // 3. Repeated-action guard still applies when frameHash == nil.
+        let coordinator = MultiStepExecutionCoordinator("重复操作")
+        let repExecutor = ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: PipelineMockInputDriver())
+        let repPlanner = PipelineMockLLM(responses: [[.typeText("dup")], [.typeText("dup")]])
+        let nilScreen = makeSamplePerception(frameHash: nil, label: "详情")
+        let round1 = try await coordinator.run(
+            display: display, planner: repPlanner, executor: repExecutor, automate: true,
+            foreground: { nilScreen.bundleIdentifier },
+            perceive: { _ in nilScreen }, look: { _, _ in nil }, hud: MockSilentHUD(),
+            validate: {}, execute: { _ in .awaitingConfirmation(executedCount: 0, pendingActions: [.typeText("dup")], reason: "confirm") }
+        )
+        if case .confirm = round1 {} else { Issue.record("Expected first round to pause for confirmation") }
+        let round2 = try await coordinator.run(
+            display: display, planner: repPlanner, executor: repExecutor, automate: true,
+            foreground: { nilScreen.bundleIdentifier },
+            perceive: { _ in nilScreen }, look: { _, _ in nil }, hud: MockSilentHUD(),
+            validate: {}, execute: { _ in .completed(executedCount: 1, downgradedCount: 0) }
+        )
+        if case let .stopped(reason, _) = round2 {
+            #expect(reason == "repeatedAction")
+        } else {
+            Issue.record("Expected repeatedAction stop under nil frameHash, got \(round2)")
+        }
+    }
+
+    @MainActor @Test func tapModeEnforcesMaxRecordingDurationOnce() async throws {
+        final class TimerGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _scheduledDurations: [Duration] = []
+            private var continuations: [CheckedContinuation<Void, any Error>] = []
+
+            var scheduledDurations: [Duration] {
+                lock.withLock { _scheduledDurations }
+            }
+
+            func wait(for duration: Duration) async throws {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                        lock.withLock {
+                            _scheduledDurations.append(duration)
+                            if Task.isCancelled {
+                                cont.resume(throwing: CancellationError())
+                            } else {
+                                continuations.append(cont)
+                            }
+                        }
+                    }
+                } onCancel: {
+                    self.cancelAll()
+                }
+            }
+
+            func cancelAll() {
+                let pending = lock.withLock { () -> [CheckedContinuation<Void, any Error>] in
+                    let items = continuations
+                    continuations.removeAll()
+                    return items
+                }
+                for c in pending {
+                    c.resume(throwing: CancellationError())
+                }
+            }
+
+            func fireOldest() {
+                let next: CheckedContinuation<Void, any Error>? = lock.withLock {
+                    guard !continuations.isEmpty else { return nil }
+                    return continuations.removeFirst()
+                }
+                next?.resume()
+            }
+
+            func waitForScheduledCount(_ expected: Int) async throws {
+                let deadline = ContinuousClock.now + .seconds(1)
+                while scheduledDurations.count < expected && ContinuousClock.now < deadline {
+                    await Task.yield()
+                }
+                try #require(scheduledDurations.count >= expected)
+            }
+        }
+
+        // Case 1: Timeout with no VAD endpoint stops cleanly and submits exactly once.
+        let gate1 = TimerGate()
+        let rec1 = PipelineMockRecorder()
+        let stt1 = PipelineMockSTT(transcript: "打开微信")
+        let launcher1 = PipelineMockLauncher()
+        let p1 = SilentCommandPipeline(
+            recorder: rec1, sttProvider: stt1, aiProvider: PipelineMockLLM(responses: []),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), appLauncher: launcher1),
+            hud: MockSilentHUD(), triggerMode: .tapToTalk, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true },
+            tapTimerSleep: { try await gate1.wait(for: $0) }
+        )
+        let (done1, sink1) = AsyncStream<Void>.makeStream()
+        p1.onActivityChanged = { activity in if activity == .idle { sink1.finish() } }
+        p1.beginListening()
+        #expect(p1.hasActiveTapMaxDurationTimer)
+        try await gate1.waitForScheduledCount(1)
+        #expect(gate1.scheduledDurations == [.seconds(30)])
+        gate1.fireOldest()
+        for await _ in done1 {}
+        #expect(!p1.hasActiveTapMaxDurationTimer)
+        #expect(rec1.stopCount == 1)
+        #expect(await stt1.callCount == 1)
+        #expect(launcher1.openedApps == ["微信"])
+        // Straggling manual stop cannot submit a second time.
+        #expect(p1.endListeningAndExecute() == nil)
+        #expect(rec1.stopCount == 1)
+
+        // Case 2: Manual second tap destroys timer before timeout; no duplicate submission.
+        let gate2 = TimerGate()
+        let rec2 = PipelineMockRecorder()
+        let stt2 = PipelineMockSTT(transcript: "打开微信")
+        let launcher2 = PipelineMockLauncher()
+        let p2 = SilentCommandPipeline(
+            recorder: rec2, sttProvider: stt2, aiProvider: PipelineMockLLM(responses: []),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), appLauncher: launcher2),
+            hud: MockSilentHUD(), triggerMode: .tapToTalk, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true },
+            tapTimerSleep: { try await gate2.wait(for: $0) }
+        )
+        p2.beginListening()
+        try await gate2.waitForScheduledCount(1)
+        #expect(p2.hasActiveTapMaxDurationTimer)
+        await p2.endListeningAndExecute()?.value
+        #expect(!p2.hasActiveTapMaxDurationTimer)
+        gate2.fireOldest()
+        #expect(rec2.stopCount == 1)
+        #expect(await stt2.callCount == 1)
+        #expect(launcher2.openedApps == ["微信"])
+
+        // Case 3: VAD silence endpoint destroys timer immediately and submits once.
+        let gate3 = TimerGate()
+        let rec3 = PipelineMockRecorder()
+        let stt3 = PipelineMockSTT(transcript: "打开微信")
+        let launcher3 = PipelineMockLauncher()
+        let p3 = SilentCommandPipeline(
+            recorder: rec3, sttProvider: stt3, aiProvider: PipelineMockLLM(responses: []),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), appLauncher: launcher3),
+            hud: MockSilentHUD(), triggerMode: .tapToTalk, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1) },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true },
+            tapTimerSleep: { try await gate3.wait(for: $0) }
+        )
+        let (done3, sink3) = AsyncStream<Void>.makeStream()
+        p3.onActivityChanged = { activity in if activity == .idle { sink3.finish() } }
+        p3.beginListening()
+        try await gate3.waitForScheduledCount(1)
+        let sendPCM = try #require(rec3.pcm)
+        sendPCM(Data(repeating: 16, count: 6400))
+        sendPCM(Data(repeating: 0, count: 38400))
+        sendPCM(Data(repeating: 0, count: 38400))
+        for await _ in done3 {}
+        #expect(!p3.hasActiveTapMaxDurationTimer)
+        gate3.fireOldest()
+        #expect(rec3.stopCount == 1)
+        #expect(await stt3.callCount == 1)
+
+        // Case 4: Esc cancel destroys timer immediately with zero submissions; busy/confirming Right Option tap ignored.
+        let gate4 = TimerGate()
+        let rec4 = PipelineMockRecorder()
+        let stt4 = PipelineMockSTT(transcript: "打开微信")
+        let p4 = SilentCommandPipeline(
+            recorder: rec4, sttProvider: stt4, aiProvider: PipelineMockLLM(responses: [[.clickElement(id: 1)]]),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: PipelineMockInputDriver()),
+            hud: MockSilentHUD(), triggerMode: .tapToTalk, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: 1, label: "发送") },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true },
+            tapTimerSleep: { try await gate4.wait(for: $0) }
+        )
+        p4.beginListening()
+        try await gate4.waitForScheduledCount(1)
+        #expect(p4.handleEscapeKey())
+        #expect(!p4.hasActiveTapMaxDurationTimer)
+        gate4.fireOldest()
+        #expect(await stt4.callCount == 0)
+
+        // Confirming state ignores Right Option beginListening tap without cancelling confirmation.
+        _ = await p4.executeTranscript("点发送")
+        #expect(p4.currentTriggerActivity == .confirming)
+        p4.handleRightOptionEvent(.beginListening)
+        #expect(p4.currentTriggerActivity == .confirming)
+        #expect(!p4.hasActiveTapMaxDurationTimer)
+    }
+
+    @MainActor @Test func budgetExcludesConfirmationWaitDuration() async throws {
+        final class FakeClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: ContinuousClock.Instant = ContinuousClock.now
+            private var sleepers: [CheckedContinuation<Void, any Error>] = []
+
+            func now() -> ContinuousClock.Instant {
+                lock.withLock { current }
+            }
+
+            func advance(by duration: Duration) {
+                lock.withLock { current = current.advanced(by: duration) }
+            }
+
+            func suspendUntilCancelled() async throws {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                        lock.withLock {
+                            if Task.isCancelled {
+                                cont.resume(throwing: CancellationError())
+                            } else {
+                                sleepers.append(cont)
+                            }
+                        }
+                    }
+                } onCancel: {
+                    let pending = self.lock.withLock { () -> [CheckedContinuation<Void, any Error>] in
+                        let items = self.sleepers
+                        self.sleepers.removeAll()
+                        return items
+                    }
+                    for c in pending { c.resume(throwing: CancellationError()) }
+                }
+            }
+        }
+
+        let clock = FakeClock()
+        var expiredCount = 0
+        let coordinator = MultiStepExecutionCoordinator(
+            "带确认的多步任务",
+            postActionSettleDelay: { _ in .zero },
+            now: { clock.now() },
+            sleep: { _ in try await clock.suspendUntilCancelled() }
+        )
+        coordinator.startDeadline { expiredCount += 1 }
+
+        let driver = PipelineMockInputDriver()
+        let executor = ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver)
+        let scans = CounterBox()
+        let planner = PipelineMockLLM(responses: [
+            [.clickElement(id: 1)], // Round 1: high-risk "发送" -> triggers confirm after 40s active
+            [.typeText("step2")],   // Round 2: 35s active -> cumulative 75s (< 90s), must continue
+            [.typeText("step3")],   // Round 3: +20s active -> cumulative 95s (> 90s), must time out
+        ])
+
+        // Round 1: takes 40s active, then pauses for confirmation.
+        let r1 = try await coordinator.run(
+            display: display, planner: planner, executor: executor, automate: true,
+            foreground: { "com.tencent.xinWeChat" },
+            perceive: { _ in
+                await scans.increment()
+                let i = await scans.count
+                clock.advance(by: .seconds(40))
+                return self.makeSamplePerception(frameHash: UInt64(i) << 40, label: "发送")
+            },
+            look: { _, _ in nil }, hud: MockSilentHUD(), validate: {},
+            execute: { actions in
+                var sm = AssistantStateMachine(phase: .thinking, safetyMode: .execute)
+                return try await executor.execute(actions, on: self.display, stateMachine: &sm)
+            }
+        )
+        if case .confirm = r1 {} else { Issue.record("Expected confirmation pause on round 1, got \(r1)") }
+        #expect(coordinator.isBudgetPaused)
+        #expect(coordinator.activeElapsedDuration == .seconds(40))
+
+        // Simulate waiting 120 seconds for user confirmation (> 90s wall-clock).
+        clock.advance(by: .seconds(120))
+        #expect(coordinator.activeElapsedDuration == .seconds(40))
+        #expect(coordinator.remainingBudget == .seconds(50))
+        #expect(!coordinator.isBudgetExhausted)
+        #expect(expiredCount == 0)
+
+        // User approves; resume execution.
+        #expect(coordinator.resumeAfterApproval(1))
+        #expect(!coordinator.isBudgetPaused)
+
+        // Round 2 adds 35s active (total 75s < 90s) and executes; Round 3 adds 20s active (total 95s > 90s) and stops with timeout.
+        let r2 = try await coordinator.run(
+            display: display, planner: planner, executor: executor, automate: true,
+            foreground: { "com.tencent.xinWeChat" },
+            perceive: { _ in
+                await scans.increment()
+                let i = await scans.count
+                clock.advance(by: i == 2 ? .seconds(35) : .seconds(20))
+                return self.makeSamplePerception(frameHash: UInt64(i) << 40, label: "详情")
+            },
+            look: { _, _ in nil }, hud: MockSilentHUD(), validate: {},
+            execute: { actions in
+                var sm = AssistantStateMachine(phase: .thinking, safetyMode: .execute)
+                return try await executor.execute(actions, on: self.display, stateMachine: &sm)
+            }
+        )
+        #expect(driver.typedTexts == ["step2"])
+        #expect(coordinator.activeElapsedDuration == .seconds(95))
+        if case let .stopped(reason, message) = r2 {
+            #expect(reason == "timeout")
+            #expect(message.contains("90秒"))
+        } else {
+            Issue.record("Expected timeout stop once active execution exceeded 90s, got \(r2)")
+        }
+    }
+
+    @MainActor @Test func integratedTerminalAndPasteRequireConfirmation() async throws {
+        // 1. Standalone terminals matched by bundle ID and normalized name (including Hyper).
+        for (bundle, app) in [
+            ("com.apple.Terminal", "Terminal"),
+            ("com.googlecode.iterm2", "iTerm2"),
+            ("dev.warp.Warp-Stable", "Warp"),
+            ("com.mitchellh.ghostty", "Ghostty"),
+            ("org.alacritty", "Alacritty"),
+            ("net.kovidgoyal.kitty", "kitty"),
+            ("com.github.wez.wezterm", "WezTerm"),
+            ("co.zeit.hyper", "Hyper"),
+            (nil as String?, "Hyper"),
+            (nil as String?, "终端"),
+        ] {
+            let typeReason = ExecutionSafetyPolicy.terminalOrPasteRisk(.typeText("ls -la"), bundle: bundle, appName: app)
+            let pasteReason = ExecutionSafetyPolicy.terminalOrPasteRisk(.hotkey(key: "V", modifiers: [.command]), bundle: bundle, appName: app)
+            #expect(typeReason != nil)
+            #expect(pasteReason != nil)
+            #expect(typeReason?.contains("输入文字") == true)
+            #expect(pasteReason?.contains("粘贴内容") == true)
+        }
+
+        // 2. IDE integrated terminal scenarios: VS Code, Cursor, Xcode, Windsurf, JetBrains.
+        let vscodeTerminal = ExecutionSafetyPolicy.terminalOrPasteRisk(
+            .typeText("npm run deploy"),
+            bundle: "com.microsoft.VSCode",
+            appName: "Visual Studio Code",
+            windowTitle: "zsh — AeroClick"
+        )
+        #expect(vscodeTerminal != nil)
+        #expect(vscodeTerminal?.contains("输入文字") == true)
+
+        let cursorReturn = ExecutionSafetyPolicy.terminalOrPasteRisk(
+            .hotkey(key: "return"),
+            bundle: "com.todesktop.230313mzl4w4u92",
+            appName: "Cursor",
+            windowTitle: "App.swift — Cursor"
+        )
+        let cursorPaste = ExecutionSafetyPolicy.terminalOrPasteRisk(
+            .hotkey(key: " v ", modifiers: [.command]),
+            bundle: "com.todesktop.230313mzl4w4u92",
+            appName: "Cursor",
+            windowTitle: "App.swift — Cursor",
+            clipboardText: "echo hello"
+        )
+        #expect(cursorReturn != nil && cursorReturn?.contains("RETURN") == true)
+        #expect(cursorPaste != nil && cursorPaste?.contains("粘贴内容") == true)
+
+        let xcodeConsole = ExecutionSafetyPolicy.terminalOrPasteRisk(
+            .typeText("po self"),
+            bundle: "com.apple.dt.Xcode",
+            appName: "Xcode",
+            windowTitle: "Debug Console — AeroClick"
+        )
+        let xcodePaste = ExecutionSafetyPolicy.terminalOrPasteRisk(
+            .shortcut(.paste),
+            bundle: "com.apple.dt.Xcode",
+            appName: "Xcode",
+            windowTitle: "Main.swift — AeroClick"
+        )
+        #expect(xcodeConsole != nil && xcodeConsole?.contains("输入文字") == true)
+        #expect(xcodePaste != nil && xcodePaste?.contains("粘贴内容") == true)
+
+        #expect(ExecutionSafetyPolicy.terminalOrPasteRisk(
+            .hotkey(key: "V", modifiers: [.shift, .command]),
+            bundle: "com.jetbrains.intellij",
+            appName: "IntelliJ IDEA",
+            windowTitle: "Main.java"
+        ) != nil)
+        #expect(ExecutionSafetyPolicy.terminalOrPasteRisk(
+            .hotkey(key: "enter"),
+            bundle: "com.exafunction.windsurf",
+            appName: "Windsurf",
+            windowTitle: "index.ts"
+        ) != nil)
+
+        // 3. Cmd+V paste side-door in ordinary app triggers confirmation on multiline clipboard or cross-app context,
+        //    and never leaks full clipboard secrets into confirmation text.
+        let secretClipboard = "line1 sk-live-secret-token-9876543210\nrm -rf /tmp/demo"
+        let pasteDriver = PipelineMockInputDriver()
+        let pasteHUD = MockSilentHUD()
+        let pasteExecutor = ActionExecutor(
+            overlay: PipelineMockOverlaySink(),
+            inputDriver: pasteDriver,
+            clipboardTextProvider: { secretClipboard }
+        )
+        let pastePipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: PipelineMockLLM(responses: [[.hotkey(key: "V", modifiers: [.command])]]),
+            actionExecutor: pasteExecutor, hud: pasteHUD, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(title: "聊天", frameHash: 42, label: "详情") },
+            visionLookProvider: { _, _ in nil }
+        )
+        let pasteOutcome = await pastePipeline.executeTranscript("粘贴进去")
+        #expect(pasteDriver.keys.isEmpty)
+        if case let .awaitingConfirmation(reason) = pasteOutcome {
+            #expect(reason.contains("粘贴内容"))
+            #expect(reason.contains("2行"))
+            #expect(!reason.contains("sk-live-secret-token-9876543210"))
+            #expect(!reason.contains("rm -rf /tmp/demo"))
+        } else {
+            Issue.record("Expected multiline Cmd+V confirmation, got \(pasteOutcome)")
+        }
+
+        // Cross-app single-line paste also triggers confirmation.
+        let crossAppPaste = ExecutionSafetyPolicy.terminalOrPasteRisk(
+            .hotkey(key: "v", modifiers: [.command]),
+            bundle: "com.tencent.xinWeChat",
+            appName: "WeChat",
+            windowTitle: "微信",
+            clipboardText: "hello",
+            crossApp: true
+        )
+        #expect(crossAppPaste != nil && crossAppPaste?.contains("粘贴内容") == true)
+
+        // 4. Confirmation text includes redacted action summary (not just app name or URL host) and redacts secrets.
+        let appRisk = try #require(ExecutionSafetyPolicy.risk(.openApp(nameOrBundleId: "陌生应用")))
+        #expect(appRisk.contains("打开应用"))
+        #expect(appRisk.contains("陌生应用"))
+        #expect(appRisk != "陌生应用")
+
+        let urlRisk = try #require(ExecutionSafetyPolicy.risk(.openURL(url: "https://evil.example.org/secret?token=abc")))
+        #expect(urlRisk.contains("打开网页"))
+        #expect(urlRisk.contains("evil.example.org"))
+        #expect(!urlRisk.contains("token=abc"))
+
+        let secretInputRisk = try #require(ExecutionSafetyPolicy.risk(.typeText("api_key=sk-supersecret123456\nnext")))
+        #expect(secretInputRisk.contains("输入文字"))
+        #expect(secretInputRisk.contains("***"))
+        #expect(!secretInputRisk.contains("sk-supersecret123456"))
     }
 }

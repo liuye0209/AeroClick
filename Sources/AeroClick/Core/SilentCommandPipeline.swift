@@ -145,6 +145,7 @@ private final class LiveAudioPump: Sendable {
 public final class SilentCommandPipeline {
     public static let defaultHUDDurationSeconds: Double = 1.5
     public static let failureHUDDurationSeconds: Double = 2.5
+    public static let defaultTapMaxRecordingDuration: Duration = .seconds(30)
 
     private let recorder: any VoiceRecorder
     private let sttProvider: any STTProvider
@@ -228,9 +229,59 @@ public final class SilentCommandPipeline {
     public var onActivityChanged: (@MainActor (TriggerPipelineActivity) -> Void)?
     public private(set) var lastAdapterMetric: AdapterExecutionMetric?
     private let triggerMode: VoiceTriggerMode
+    private let tapMaxRecordingDuration: Duration?
+    private let tapTimerSleep: @Sendable (Duration) async throws -> Void
     private var endpoint: RecordingEndpoint?
+    private var tapMaxDurationTask: Task<Void, Never>?
     private var isRecording = false {
-        didSet { if !isRecording { endpoint?.cancel(); endpoint = nil } }
+        didSet {
+            if !isRecording {
+                endpoint?.cancel()
+                endpoint = nil
+                cancelTapMaxDurationTimer()
+            }
+        }
+    }
+
+    var hasActiveTapMaxDurationTimer: Bool {
+        tapMaxDurationTask != nil
+    }
+
+    private var resolvedTapMaxRecordingDuration: Duration {
+        if let configured = tapMaxRecordingDuration, configured > .zero {
+            return configured
+        }
+        let bytes = recorder.maxPCMBytes
+        if bytes > 0 {
+            return .seconds(Double(bytes) / 32_000.0)
+        }
+        return Self.defaultTapMaxRecordingDuration
+    }
+
+    private func cancelTapMaxDurationTimer() {
+        tapMaxDurationTask?.cancel()
+        tapMaxDurationTask = nil
+    }
+
+    private func startTapMaxDurationTimer(turnID: UUID) {
+        cancelTapMaxDurationTimer()
+        let duration = resolvedTapMaxRecordingDuration
+        let sleepFn = tapTimerSleep
+        tapMaxDurationTask = Task { @MainActor [weak self] in
+            do {
+                try await sleepFn(duration)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, self.isRecording, self.activeTurnID == turnID else { return }
+            self.tapMaxDurationTask = nil
+            self.endListeningAndExecute()
+        }
+    }
+
+    deinit {
+        tapMaxDurationTask?.cancel()
+        endpoint?.cancel()
     }
     private var isExecutingForegroundTurn = false
     private var activeExecutionTask: Task<Void, Never>?
@@ -285,7 +336,9 @@ public final class SilentCommandPipeline {
                 _ = await PermissionGate.shared.request(.microphone, openSettingsAfterPrompt: true)
             }
         },
-        nowProvider: @escaping @Sendable () -> Date = Date.init
+        nowProvider: @escaping @Sendable () -> Date = Date.init,
+        tapMaxRecordingDuration: Duration? = nil,
+        tapTimerSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.recorder = recorder
         self.sttProvider = sttProvider
@@ -293,6 +346,8 @@ public final class SilentCommandPipeline {
         self.aiProvider = aiProvider
         self.actionExecutor = actionExecutor
         self.triggerMode = triggerMode
+        self.tapMaxRecordingDuration = tapMaxRecordingDuration
+        self.tapTimerSleep = tapTimerSleep
         self.hud = hud
         self.stateMachine = AssistantStateMachine(phase: .idle, safetyMode: safetyMode)
         self.recipeCache = recipeCache
@@ -387,6 +442,27 @@ public final class SilentCommandPipeline {
         }
     }
 
+    /// Routes high-level Right Option trigger events to the pipeline while enforcing tap-mode state guards.
+    public func handleRightOptionEvent(_ event: RightOptionTriggerEvent) {
+        switch event {
+        case .beginListening:
+            if triggerMode == .tapToTalk,
+               currentTriggerActivity == .busy || currentTriggerActivity == .confirming
+            {
+                return
+            }
+            beginListening()
+        case .endListening:
+            endListeningAndExecute()
+        case .cancelHold:
+            cancelListeningWithoutExecution()
+        case .escapePressed:
+            _ = handleEscapeKey()
+        case .returnPressed:
+            _ = handleReturnKey()
+        }
+    }
+
     /// Triggered on Push-to-Talk press.
     public func beginListening() {
         guard !isRecording else { return }
@@ -437,6 +513,9 @@ public final class SilentCommandPipeline {
             try recorder.startRecording()
             activeLiveAudioPump = livePump
             isRecording = true
+            if triggerMode == .tapToTalk {
+                startTapMaxDurationTimer(turnID: turn)
+            }
             stateMachine.resetToIdle()
             try? stateMachine.transition(to: .listening)
             notifyActivityChanged()
@@ -691,6 +770,12 @@ public final class SilentCommandPipeline {
         do {
             try stateMachine.approveConfirmation()
             notifyActivityChanged()
+            pending.loop?.resumeBudgetAfterConfirmation()
+            if pending.loop?.isBudgetExhausted == true {
+                stateMachine.resetToIdle()
+                hud.showStatus("已达到90秒上限，已停止", durationSeconds: Self.failureHUDDurationSeconds)
+                return .failed("timeout")
+            }
             if pending.actions.isEmpty, let loop = pending.loop {
                 return await runLoop(loop, display: pending.display, turnID: turnID)
             }
@@ -734,8 +819,9 @@ public final class SilentCommandPipeline {
                 }
                 let summary = pending.hudSummary ?? Self.summaryHUD(for: pending.actions)
                 hud.showStatus(summary, durationSeconds: Self.defaultHUDDurationSeconds)
-                return .llmExecuted(actionCount: executedCount, usedVisionLook: false)
+                return .llmExecuted(actionCount: executedCount, usedVisionLook: pending.loop?.usedVision ?? false)
             case let .awaitingConfirmation(_, remaining, reason):
+                pending.loop?.pauseBudgetForConfirmation()
                 pendingConfirmation = PendingConfirmation(
                     actions: remaining,
                     display: pending.display,
