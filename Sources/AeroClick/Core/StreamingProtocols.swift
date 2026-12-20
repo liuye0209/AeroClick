@@ -28,10 +28,32 @@ public struct AudioCaptureConfig: Codable, Sendable, Equatable {
     }
 
     public static let `default` = AudioCaptureConfig()
+
+    var maxPCMBytes: Int { sampleRateHz * MemoryLayout<Int16>.size * maxDurationSeconds }
+}
+
+/// One budget per utterance, including the converter's drained tail.
+struct PCMByteBudget: Sendable {
+    private(set) var remaining: Int
+    private(set) var exceeded = false
+
+    init(limit: Int) { remaining = max(0, limit) }
+
+    mutating func accept(_ pcm: Data) -> Data {
+        guard pcm.count <= remaining else {
+            exceeded = true
+            defer { remaining = 0 }
+            return Data(pcm.prefix(remaining))
+        }
+        remaining -= pcm.count
+        return pcm
+    }
 }
 
 /// Listen-only voice recording contract (no TTS, no filler audio).
 public protocol VoiceRecorder: Sendable {
+    var maxPCMBytes: Int { get }
+    var recordingLimitExceeded: Bool { get }
     func prepare() throws
     func startRecording() throws
     func stopRecording() -> Data
@@ -39,6 +61,8 @@ public protocol VoiceRecorder: Sendable {
 }
 
 public extension VoiceRecorder {
+    var maxPCMBytes: Int { AudioCaptureConfig.default.maxPCMBytes }
+    var recordingLimitExceeded: Bool { false }
     func setPCMChunkHandler(_ handler: (@Sendable (Data) -> Void)?) {}
 }
 

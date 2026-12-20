@@ -91,7 +91,6 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
             safetyMode: config.interactionMode,
             recipeCache: recipeCache,
             recipePersistenceURL: RecipeCacheStore.defaultRecipesURL,
-            enableParallelPerception: true,
             onBeginListeningPrewarm: {
                 if let url = prewarmEndpointURL {
                     sharedTransport.prewarm(endpointURL: url)

@@ -197,6 +197,8 @@ public enum STTTranscriptCleaner: Sendable {
 
     // Anchor to the utterance so "输入 …" / "search for …" can quote a refusal.
     private static let refusalPatterns = [
+        #"(?i)^(?:[“"']\s*)?(?:(?:i['’]m |i am )?sorry[,.! ]+(?:but )?)?i (?:can(?:not|'t|’t| not)|am unable to) (?:do (?:that|this)|(?:perform|execute|complete|process) (?:that|this|the|your) (?:action|task|request|command))\b"#,
+        #"^[「“"]?(?:(?:很|非常)?抱歉|对不起|對不起)?[，,。！!\s]*我?(?:无法|無法|不能|没法|沒法)(?:为您|为你|為您|為你)?(?:帮你|帮您|幫你|幫您|(?:执行|執行|完成|处理|處理)(?:此|这个|這個|这项|這項|该|該|您的|你的|這一|这一)?(?:操作|任务|任務|请求|請求|指令|命令))"#,
         #"(?i)^(?:[“"']\s*)?(?:as an ai\b|(?:(?:i['’]m |i am )?sorry[,.! ]+(?:but )?)?i (?:can(?:not|'t|’t| not)|am unable to) (?:assist|help|comply|provide|transcribe|fulfill)\b)"#,
         #"^[「“"]?(?:(?:很|非常)?抱歉|对不起|對不起)?[，,。！!\s]*(?:作为(?:一个)?(?:人工智能|AI)|我(?:无法|無法|不能|没法)(?:为您|为你|為您|為你)?(?:协助|協助|帮助|幫助|提供帮助|提供協助|满足|完成该请求|转写|轉寫))"#,
     ]

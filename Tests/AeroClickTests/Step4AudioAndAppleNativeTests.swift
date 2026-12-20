@@ -5,6 +5,48 @@ import Testing
 
 @Suite("Step 4: appleNative On-Device Constraints & AudioRecorder Safety")
 struct Step4AudioAndAppleNativeTests {
+    @Test("同一字节预算限制所有 PCM 块和尾帧，下一次录音独立计算")
+    func p1PCMBudget() {
+        var full = PCMByteBudget(limit: AudioCaptureConfig.default.maxPCMBytes)
+        #expect(full.accept(Data(repeating: 1, count: 960_000)).count == 960_000)
+        #expect(!full.exceeded)
+        #expect(full.accept(Data([0, 0])).isEmpty)
+        #expect(full.exceeded)
+        let config = AudioCaptureConfig(sampleRateHz: 8_000, maxDurationSeconds: 2)
+        var budget = PCMByteBudget(limit: config.maxPCMBytes)
+        let chunk = Data(repeating: 1, count: 31_998)
+        #expect(budget.accept(chunk) == chunk)
+        #expect(!budget.exceeded)
+        #expect(budget.accept(Data([2, 3, 4, 5])) == Data([2, 3]))
+        #expect(budget.exceeded)
+        #expect(budget.accept(Data([6, 7])).isEmpty)
+        budget = PCMByteBudget(limit: config.maxPCMBytes)
+        #expect(budget.remaining == 32_000)
+        #expect(!budget.exceeded)
+    }
+
+    @Test("设备变化的路由检查和拆卸离开通知线程，无需打开麦克风")
+    @MainActor
+    func p1DeferredAudioRecovery() async {
+        let calls = LockedCounter()
+        let onPostingThread = LockedCounter()
+        let recorder = AudioRecorder(
+            micAuthorizationProvider: { false },
+            inputDeviceAvailabilityProvider: {
+                if Thread.isMainThread { onPostingThread.increment() }
+                calls.increment()
+                return false
+            },
+            installSystemObservers: false
+        )
+        recorder.handleAudioEnvironmentChanged(reason: "test")
+        let deadline = ContinuousClock.now + .seconds(2)
+        while calls.value == 0 && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(calls.value == 1)
+        #expect(onPostingThread.value == 0)
+        #expect(recorder.currentSessionID == 0)
+    }
+
     @Test("Once guard executes closure strictly once even under concurrent calls")
     func onceGuardPreventsDoubleResumeConcurrently() async {
         let once = Once()

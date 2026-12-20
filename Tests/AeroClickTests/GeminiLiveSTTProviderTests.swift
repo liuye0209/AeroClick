@@ -272,13 +272,54 @@ struct GeminiLiveSTTProviderTests {
         #expect(vad["disabled"] as? Bool == true)
     }
 
-    @Test("Buffers pre-setup PCM chunks, streams 100ms frames, sends activityEnd, and resolves immediately on generationComplete")
-    func streamsFramesAndResolvesOnGenerationComplete() async throws {
+    @Test("拒答、转写失败与合法引用分开处理")
+    func p1Refusals() {
+        for refusal in ["抱歉，我无法执行此操作。", "对不起，我不能帮你。", "抱歉，无法完成您的请求。",
+                        "很抱歉，我無法執行這項操作。", "Sorry, I can't do that.",
+                        "I’m sorry, but I cannot perform this action.", "I can't transcribe this audio."] {
+            #expect(STTTranscriptCleaner.cleanAndValidate(refusal) == nil)
+            #expect(STTTranscriptCleaner.cleanAndValidate("输入 " + refusal) == "输入 " + refusal)
+            #expect(STTTranscriptCleaner.cleanAndValidate("search for " + refusal) == "search for " + refusal)
+        }
+        for command in ["我无法打开微信，请帮我打开", "输入抱歉", "I can't find Safari, open it"] {
+            #expect(STTTranscriptCleaner.cleanAndValidate(command) == command)
+        }
+    }
+
+    @Test("生成完成后仍接收 SMART 最终修订，清空或中断不执行旧文字",
+          arguments: ["replace", "clear", "interrupt", "timeout"])
+    func p1SmartCompletion(scenario: String) async throws {
+        let end: MockLiveWebSocketTask.RecvStep = switch scenario {
+        case "replace": .message(#"{"serverContent":{"inputTranscription":{"text":"打开日历"},"turnComplete":true}}"#)
+        case "clear": .message(#"{"serverContent":{"inputTranscription":{},"turnComplete":true}}"#)
+        case "interrupt": .message(#"{"serverContent":{"interrupted":true,"turnComplete":true}}"#)
+        default: .hang
+        }
+        let socket = MockLiveWebSocketTask(receiveSteps: [
+            .message(#"{"setupComplete":{}}"#),
+            .afterEnd(#"{"serverContent":{"inputTranscription":{"text":"打开 Safari"}}}"#),
+            .message(#"{"serverContent":{"generationComplete":true}}"#), end
+        ])
+        let session = try await GeminiLiveSTTProvider(
+            endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+            connector: MockLiveWebSocketConnector(tasks: [socket]),
+            finalizationTimeoutNanoseconds: 200_000_000
+        ).startSession()
+        await session.sendPCMChunk(Data(repeating: 1, count: 3200))
+        if scenario == "replace" {
+            #expect(try await session.finish().text == "打开日历")
+        } else {
+            await #expect(throws: STTError.self) { _ = try await session.finish() }
+        }
+        await socket.checkClosedOnce()
+    }
+
+    @Test("握手前缓存 PCM，按 100ms 分帧，尾帧结束后接受本轮终态转写")
+    func streamsFramesAndResolvesOnTurnComplete() async throws {
         let mockTask = MockLiveWebSocketTask(receiveSteps: [
             .message(#"{"setupComplete":{}}"#, delayNanoseconds: 15_000_000),
             .message(#"{"serverContent":{"interimInputTranscription":{"text":"打开"}}}"#),
-            .message(#"{"serverContent":{"inputTranscription":{"text":"打开 Safari。"}}}"#),
-            .message(#"{"serverContent":{"generationComplete":true}}"#),
+            .afterEnd(#"{"serverContent":{"inputTranscription":{"text":"打开 Safari。"},"turnComplete":true}}"#),
             .hang,
         ])
         let connector = MockLiveWebSocketConnector(tasks: [mockTask])
@@ -352,8 +393,7 @@ struct GeminiLiveSTTProviderTests {
         // 3. Noise-only transcript throws emptyTranscript (allowing batch fallback)
         let noiseTask = MockLiveWebSocketTask(receiveSteps: [
             .message(#"{"setupComplete":{}}"#),
-            .message(#"{"serverContent":{"inputTranscription":{"text":"[BLANK_AUDIO]"}}}"#),
-            .message(#"{"serverContent":{"generationComplete":true}}"#),
+            .afterEnd(#"{"serverContent":{"inputTranscription":{"text":"[BLANK_AUDIO]"},"turnComplete":true}}"#),
         ])
         let noiseProvider = GeminiLiveSTTProvider(
             endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,

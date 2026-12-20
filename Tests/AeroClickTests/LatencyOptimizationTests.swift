@@ -24,12 +24,16 @@ private final class StreamingMockRecorder: VoiceRecorder, @unchecked Sendable {
     private let chunksToEmit: [Data]
     private let wavData: Data
     private let tail: Data
+    let maxPCMBytes: Int
 
-    init(chunks: [Data] = [Data(repeating: 0x10, count: 3200)], tail: Data = Data()) {
+    init(chunks: [Data] = [Data(repeating: 0x10, count: 3200)], tail: Data = Data(),
+         wavLimit: Int? = nil, maxPCMBytes: Int = AudioCaptureConfig.default.maxPCMBytes) {
+        self.maxPCMBytes = maxPCMBytes
         self.chunksToEmit = chunks
         self.tail = tail
         let combined = chunks.reduce(into: Data()) { $0.append($1) } + tail
-        self.wavData = WAVEncoder.encodePCM16Mono(pcmData: combined.isEmpty ? Data(repeating: 0x08, count: 640) : combined)
+        let pcm = combined.isEmpty ? Data(repeating: 0x08, count: 640) : combined
+        self.wavData = WAVEncoder.encodePCM16Mono(pcmData: Data(pcm.prefix(wavLimit ?? pcm.count)))
     }
 
     func prepare() throws {}
@@ -403,10 +407,68 @@ struct LatencyOptimizationTests {
         #expect(pipeline.currentTriggerActivity == .idle)
     }
 
-    @Test("Parallel perception overlaps STT finalization on LLM path and cancels immediately on fast-path hit")
+    @Test("分离的结束消息不能把早到的转写当成整句话，回退完整 WAV")
     @MainActor
-    func parallelPerceptionOverlapsAndCancelsOnFastPath() async {
-        // 1. LLM path: 120ms STT + 120ms perception run in parallel -> total wall < 210ms and perception called ONCE
+    func p1UncertainFinalFallsBack() async {
+        let pcm = Data(repeating: 0x22, count: 3300)
+        let socket = MockLiveWebSocketTask(receiveSteps: [
+            .message(#"{"setupComplete":{}}"#),
+            .afterEnd(#"{"serverContent":{"inputTranscription":{"text":"打开 Safari"}}}"#),
+            .message(#"{"serverContent":{"generationComplete":true}}"#),
+            .message(#"{"serverContent":{"turnComplete":true}}"#),
+            .message(#"{"serverContent":{"inputTranscription":{"text":"取消"}}}"#)
+        ])
+        let live = GeminiLiveSTTProvider(endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+                                         connector: MockLiveWebSocketConnector(tasks: [socket]))
+        let batch = DelayedBatchSTT(transcript: "停止")
+        let launcher = LatencyMockLauncher()
+        let pipeline = streamingPipeline(StreamingMockRecorder(chunks: [pcm]), batch: batch, live: live,
+                                         launcher: launcher, hud: LatencyMockHUD())
+        pipeline.beginListening()
+        await pipeline.endListeningAndExecute()?.value
+        #expect(launcher.openedApps.isEmpty)
+        #expect(await batch.callCount == 1)
+        let wav = await batch.receivedWAV
+        #expect(wav == WAVEncoder.encodePCM16Mono(pcmData: pcm))
+    }
+
+    @Test("录音超限不得继续转写或执行，恰好到达边界仍可完整回退",
+          arguments: ["exact", "live", "fallback", "batch"])
+    @MainActor
+    func p1RecordingLimit(mode: String) async {
+        let exact = mode == "exact"
+        // Exercise the inclusive edge at the shortest supported duration to avoid
+        // running a 30-second PCM analysis on the main actor during other UI tests.
+        let limit = AudioCaptureConfig(maxDurationSeconds: exact ? 2 : 30).maxPCMBytes
+        let recorder = StreamingMockRecorder(chunks: [Data(repeating: 0x13, count: limit - 2)],
+                                            tail: Data(repeating: 0x27, count: exact ? 2 : 4),
+                                            wavLimit: mode == "batch" ? nil : limit, maxPCMBytes: limit)
+        let batch = DelayedBatchSTT(transcript: "打开 Safari")
+        let session = ScriptedLiveSession(outcome: mode == "live"
+            ? .success(STTResult(text: "打开 Safari", provider: .cloudGeminiLive))
+            : .failure(STTError.networkTimeout))
+        let launcher = LatencyMockLauncher()
+        let hud = LatencyMockHUD()
+        let pipeline = streamingPipeline(recorder, batch: batch,
+            live: mode == "batch" ? nil : ScriptedLiveSTTProvider(session: session), launcher: launcher, hud: hud)
+        pipeline.beginListening()
+        await pipeline.endListeningAndExecute()?.value
+        let sent = await session.receivedChunks.reduce(0) { $0 + $1.count }
+        #expect(sent <= limit)
+        #expect(await batch.callCount == (exact ? 1 : 0))
+        #expect(launcher.openedApps == (exact ? ["Safari"] : []))
+        #expect(pipeline.currentTriggerActivity == .idle)
+        if exact {
+            #expect(sent == limit)
+            #expect(await batch.receivedWAV?.count == limit + 44)
+        } else {
+            #expect(hud.entries.last?.contains("过长") == true)
+        }
+    }
+
+    @Test("转写后先判断本地路由，模型路径感知一次，本地命中完全不截图")
+    @MainActor
+    func p1LocalRouteBeforePerception() async {
         let perceptionCounter = AtomicCounter()
         let driver = LatencyMockInputDriver()
         let llm = LatencyMockLLM(actions: [.clickElement(id: 1)])
@@ -432,18 +494,14 @@ struct LatencyOptimizationTests {
             onMissingMicPermission: {}
         )
 
-        let t0 = ContinuousClock.now
         pipeline.beginListening()
         await pipeline.endListeningAndExecute()?.value
-        let elapsed = t0.duration(to: .now)
-        let elapsedMs = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
 
         #expect(await perceptionCounter.count == 1)
         #expect(await llm.callCount == 1)
         #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
-        #expect(elapsedMs < 220.0, "Expected parallel STT + perception (<220ms), got \(elapsedMs)ms")
 
-        // 2. Fast-path hit ('打开 Safari。'): cancels slow 2s perception immediately and finishes in <200ms
+        // A slow capture must never even start on a local hit.
         let slowCounter = AtomicCounter()
         let launcher = LatencyMockLauncher()
         let fastPipeline = SilentCommandPipeline(
@@ -459,6 +517,7 @@ struct LatencyOptimizationTests {
             enableParallelPerception: true,
             displayProvider: { self.display },
             perceptionProvider: { _ in
+                await slowCounter.increment()
                 do {
                     try await Task.sleep(nanoseconds: 2_000_000_000)
                 } catch {
@@ -478,6 +537,7 @@ struct LatencyOptimizationTests {
         let fastMs = Double(fastDur.components.seconds) * 1000.0 + Double(fastDur.components.attoseconds) / 1e15
 
         #expect(launcher.openedApps == ["Safari"])
+        #expect(await slowCounter.count == 0)
         #expect(fastMs < 300.0, "Expected fast-path short-circuit without awaiting slow perception, got \(fastMs)ms")
     }
 

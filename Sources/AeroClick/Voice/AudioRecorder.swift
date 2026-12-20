@@ -408,7 +408,9 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
     private var isRecording = false
     private var tapInstalled = false
     private var recordingSessionID: UInt64 = 0
-    private let maxBytes: Int
+    private var byteBudget: PCMByteBudget
+    public var maxPCMBytes: Int { config.maxPCMBytes }
+    public var recordingLimitExceeded: Bool { lock.withLock { byteBudget.exceeded } }
     public static let defaultTailDelayNanoseconds: UInt64 = 70_000_000 // 70ms tail drain (60-80ms target)
 
     private var onLevelUpdate: (@Sendable (Double) -> Void)?
@@ -510,7 +512,7 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
         self.cuePlayer = cuePlayer
         self.micAuthorizationProvider = micAuthorizationProvider
         self.inputDeviceAvailabilityProvider = inputDeviceAvailabilityProvider
-        self.maxBytes = config.sampleRateHz * 2 * config.maxDurationSeconds
+        self.byteBudget = PCMByteBudget(limit: config.maxPCMBytes)
 
         if installSystemObservers {
             installRecoveryObservers()
@@ -552,6 +554,7 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let audioEngine = acquireOrRebuildEngineLocked()
+        observeConfigurationLocked(audioEngine)
         audioEngine.prepare()
     }
 
@@ -576,6 +579,7 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
 
         let audioEngine = acquireOrRebuildEngineLocked()
         pcmBuffer.removeAll(keepingCapacity: false)
+        byteBudget = PCMByteBudget(limit: maxPCMBytes)
 
         let inputNode = audioEngine.inputNode
         let hardwareFormat = inputNode.inputFormat(forBus: 0)
@@ -616,6 +620,7 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
 
         recordingSessionID &+= 1
         let activeSession = recordingSessionID
+        observeConfigurationLocked(audioEngine)
         activeConverter = converter
         activeTargetFormat = targetFormat
 
@@ -734,20 +739,21 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
         let pcmCallback = onPCMChunk
         var capturedPCM = pcmBuffer
         pcmBuffer.removeAll(keepingCapacity: false)
-        if !drainedTail.isEmpty {
-            let remaining = maxBytes - capturedPCM.count
-            if remaining > 0 {
-                capturedPCM.append(drainedTail.prefix(remaining))
-            }
-        }
+        let acceptedTail = byteBudget.accept(drainedTail)
+        capturedPCM.append(acceptedTail)
+        let truncated = byteBudget.exceeded
         lock.unlock()
 
-        if wasRecording && !drainedTail.isEmpty {
-            pcmCallback?(drainedTail)
+        if wasRecording && !acceptedTail.isEmpty {
+            pcmCallback?(acceptedTail)
         }
 
         return autoreleasepool {
             activeEngine?.reset()
+            guard !truncated else {
+                AeroLogger.audio.warning("AudioRecorder discarded overlong capture")
+                return Data()
+            }
             guard !capturedPCM.isEmpty else {
                 if wasRecording {
                     AeroLogger.audio.warning("AudioRecorder stopped: empty PCM buffer (bytes=0, duration=0.00s)")
@@ -777,10 +783,22 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
         return stopRecording(expectedSessionID: expectedSessionID)
     }
 
-    /// Triggers an immediate engine invalidation & rebuild on the next capture (exposed for route/wake recovery).
+    /// Keep route probing and engine disposal off the notification thread.
     public func handleAudioEnvironmentChanged(reason: String) {
+        let session = currentSessionID
+        observerQueue.async { [weak self] in
+            self?.recoverAudioEnvironment(reason: reason, session: session)
+        }
+    }
+
+    private func recoverAudioEnvironment(reason: String, session: UInt64, source: ObjectIdentifier? = nil) {
+        dispatchPrecondition(condition: .onQueue(observerQueue))
         let routeAvailable = inputDeviceAvailabilityProvider()
         lock.lock()
+        guard session == recordingSessionID, source == nil || source == engine.map(ObjectIdentifier.init) else {
+            lock.unlock()
+            return
+        }
         engineNeedsRebuild = true
         // A replacement device can be available while the old tap is invalid.
         // stopRecording already owns removal and the converter once it clears tapInstalled.
@@ -821,16 +839,26 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
             let fresh = AVAudioEngine()
             engine = fresh
             engineNeedsRebuild = false
-            engineConfigObserver = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: fresh,
-                queue: nil
-            ) { [weak self] _ in
-                self?.handleAudioEnvironmentChanged(reason: "AVAudioEngineConfigurationChange")
-            }
             return fresh
         }
         return engine!
+    }
+
+    private func observeConfigurationLocked(_ active: AVAudioEngine) {
+        if let engineConfigObserver { NotificationCenter.default.removeObserver(engineConfigObserver) }
+        let source = ObjectIdentifier(active)
+        let session = recordingSessionID
+        let queue = observerQueue
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: active, queue: nil
+        ) { [weak self] _ in
+            // AVAudioEngine delivers this on an internal queue. Do not even acquire the
+            // recorder lock here: start/stop may be waiting for this notification to return.
+            queue.async { [weak self] in
+                self?.recoverAudioEnvironment(reason: "AVAudioEngineConfigurationChange",
+                                              session: session, source: source)
+            }
+        }
     }
 
     private func tearDownEngineLocked() {
@@ -919,22 +947,14 @@ public final class AudioRecorder: VoiceRecorder, @unchecked Sendable {
         let recording = isRecording && (recordingSessionID == sessionID)
         let levelCallback = onLevelUpdate
         let pcmCallback = onPCMChunk
-        if recording {
-            let remaining = maxBytes - pcmBuffer.count
-            if remaining > 0 {
-                if chunk.count <= remaining {
-                    pcmBuffer.append(chunk)
-                } else {
-                    pcmBuffer.append(chunk.prefix(remaining))
-                }
-            }
-        }
+        let accepted = recording ? byteBudget.accept(chunk) : Data()
+        if !accepted.isEmpty { pcmBuffer.append(accepted) }
         lock.unlock()
 
         if recording {
             levelCallback?(chunkPeakDBFS)
-            if !chunk.isEmpty {
-                pcmCallback?(chunk)
+            if !accepted.isEmpty {
+                pcmCallback?(accepted)
             }
         }
     }

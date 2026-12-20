@@ -889,8 +889,13 @@ public final class ActionExecutor {
                 )
             }
 
-            let scan = try await ocrScanner.scanActiveWindowOCR()
-            try Task.checkCancellation()
+            let scan: LocalOCRScanSnapshot
+            do {
+                scan = try await requirePerception { try await ocrScanner.scanActiveWindowOCR() }
+            } catch let ActionExecutionError.safeModeActive(reason) {
+                stateMachine.enterSafeMode(reason: reason)
+                throw ActionExecutionError.safeModeActive(reason)
+            }
             currentElementMap = scan.elementMap
 
             if let matched = scan.elementMap.findFirst(matching: { predicate($0.label) }) {
@@ -1064,13 +1069,20 @@ public final class ActionExecutor {
                 try stateMachine.transition(to: .acting)
             }
 
-            let stepResult = try await perform(
-                action,
-                on: display,
-                safetyMode: stateMachine.safetyMode,
-                validate: validate,
-                expectedCursorLocation: &expectedCursorLocation
-            )
+            let stepResult: StepResult
+            do {
+                stepResult = try await perform(
+                    action,
+                    on: display,
+                    safetyMode: stateMachine.safetyMode,
+                    validate: validate,
+                    expectedCursorLocation: &expectedCursorLocation
+                )
+            } catch let ActionExecutionError.safeModeActive(reason) {
+                try validate()
+                stateMachine.enterSafeMode(reason: reason)
+                throw ActionExecutionError.safeModeActive(reason)
+            }
             try validate()
             if let movedDistance = stepResult.userMouseMovedDistance {
                 AeroLogger.trigger.warning("Paused automation mid-step due to user mouse movement (\(movedDistance, privacy: .public)pt > 24pt)")
@@ -1137,6 +1149,21 @@ public final class ActionExecutor {
 
         static let executed = StepResult(downgraded: false, unchangedStopHash: nil)
         static let downgradedResult = StepResult(downgraded: true, unchangedStopHash: nil)
+    }
+
+    private func requirePerception<T>(_ read: @MainActor () async throws -> T?) async throws -> T {
+        do {
+            try Task.checkCancellation()
+            guard let result = try await read() else { throw ScreenCaptureError.hashingFailed }
+            try Task.checkCancellation()
+            return result
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            let reason = (error as? ScreenCaptureError)?.errorCode ?? (error as? AeroErrorCode) ?? .perceptionFailed
+            throw ActionExecutionError.safeModeActive(reason)
+        }
     }
 
     private func perform(
@@ -1344,7 +1371,7 @@ public final class ActionExecutor {
                 return .downgradedResult
             }
 
-            let beforeHash = try? await hashProbe?.captureCurrentFrameHash()
+            let beforeHash = try await requirePerception { try await hashProbe?.captureCurrentFrameHash() }
             try validate()
             let (deltaX, deltaY) = Self.scrollStepDelta(
                 direction: direction,
@@ -1361,13 +1388,10 @@ public final class ActionExecutor {
             if let moved = detectUserMouseMovement(from: expectedCursorLocation) {
                 return StepResult(downgraded: false, unchangedStopHash: nil, userMouseMovedDistance: moved)
             }
-            let afterHash = try? await hashProbe?.captureCurrentFrameHash()
+            let afterHash = try await requirePerception { try await hashProbe?.captureCurrentFrameHash() }
             try validate()
 
-            if let beforeHash,
-               let afterHash,
-               ImageHasher.isUnchanged(beforeHash, afterHash, threshold: hammingThreshold)
-            {
+            if ImageHasher.isUnchanged(beforeHash, afterHash, threshold: hammingThreshold) {
                 overlay.showCaption(
                     "画面未变化（已到底/不可滚动），停止继续滚动",
                     anchor: defaultCaptionAnchor(on: display),
@@ -1391,7 +1415,7 @@ public final class ActionExecutor {
                 overlay.showCaption("Scroll \(direction.rawValue) until \"\(query)\"", anchor: defaultCaptionAnchor(on: display), on: display)
                 return .downgradedResult
             }
-            guard let ocrScanner else { return .executed }
+            guard let ocrScanner else { throw ActionExecutionError.safeModeActive(.perceptionFailed) }
             let clampedSteps = max(1, maxSteps)
             let (deltaX, deltaY) = Self.scrollStepDelta(direction: direction, viewportFraction: 0.85, display: display)
             let axPoint = target.map { CoordinateMapper.normalizedToAX($0, on: display) }
@@ -1410,7 +1434,7 @@ public final class ActionExecutor {
                 if let moved = detectUserMouseMovement(from: expectedCursorLocation) {
                     return StepResult(downgraded: false, unchangedStopHash: nil, userMouseMovedDistance: moved)
                 }
-                let scan = try await ocrScanner.scanActiveWindowOCR()
+                let scan = try await requirePerception { try await ocrScanner.scanActiveWindowOCR() }
                 try validate()
                 currentElementMap = scan.elementMap
                 if let matched = scan.elementMap.fuzzyFind(text: query) {

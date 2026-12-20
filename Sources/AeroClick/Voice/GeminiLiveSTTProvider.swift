@@ -71,11 +71,8 @@ public struct URLSessionLiveWebSocketConnector: LiveWebSocketConnecting {
 
 enum GeminiLiveServerEvent: Sendable, Equatable {
     case setupComplete
-    case interimTranscript(String)
-    case finalTranscript(String)
-    case generationComplete
-    case turnComplete
-    case activityEnd
+    case turnComplete(transcript: String?)
+    case interrupted
     case serverError(code: Int?, message: String)
     case ignored
 
@@ -104,31 +101,14 @@ enum GeminiLiveServerEvent: Sendable, Equatable {
         }
 
         if let sc = root["serverContent"] as? [String: Any] {
-            if let interim = sc["interimInputTranscription"] as? [String: Any],
-               let text = interim["text"] as? String,
-               !text.isEmpty
-            {
-                events.append(.interimTranscript(text))
+            if (sc["interrupted"] as? Bool) == true {
+                events.append(.interrupted)
+            } else if (sc["turnComplete"] as? Bool) == true {
+                // SMART replaces the entire buffer. Separate input updates have no ordering
+                // guarantee relative to generation/turn completion, so prefer WAV on ambiguity.
+                let input = sc["inputTranscription"] as? [String: Any]
+                events.append(.turnComplete(transcript: input?["text"] as? String))
             }
-            if let input = sc["inputTranscription"] as? [String: Any],
-               let text = input["text"] as? String,
-               !text.isEmpty
-            {
-                events.append(.finalTranscript(text))
-            }
-            if (sc["generationComplete"] as? Bool) == true {
-                events.append(.generationComplete)
-            }
-            if (sc["turnComplete"] as? Bool) == true {
-                events.append(.turnComplete)
-            }
-        }
-
-        if let va = root["voiceActivity"] as? [String: Any],
-           let vaType = va["type"] as? String,
-           vaType.uppercased() == "ACTIVITY_END"
-        {
-            events.append(.activityEnd)
         }
 
         return events.isEmpty ? [.ignored] : events
@@ -139,7 +119,7 @@ enum GeminiLiveServerEvent: Sendable, Equatable {
 
 /// Native `URLSessionWebSocketTask` streaming STT client targeting Gemini Live API (`gemini-transcribe-live-1`).
 /// Streams 16kHz 16-bit mono PCM in ~100ms chunks (`3200` bytes) with manual endpointing
-/// (`automaticActivityDetection.disabled = true`) and resolves immediately on `generationComplete` / `turnComplete`.
+/// (`automaticActivityDetection.disabled = true`) and accepts only a transcript attached to `turnComplete`.
 public struct GeminiLiveSTTProvider: LiveSTTProvider {
     public static let defaultModel = "gemini-transcribe-live-1"
     /// 100ms @ 16kHz Int16 mono = 1600 samples * 2 bytes = 3200 bytes.
@@ -326,7 +306,6 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
 
     private var state: State = .connecting
     private var pendingPCM = Data()
-    private var finalizedSegments: [String] = []
     private var receiveLoopTask: Task<Void, Never>?
     private var writerTask: Task<Void, Never>?
     private var deadlineTask: Task<Void, Never>?
@@ -497,19 +476,17 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
             // Drain the pre-setup backlog before processing a queued end event.
             await writerTask?.value
 
-        case .interimTranscript, .activityEnd:
-            break
+        case .interrupted:
+            transitionToFailed(STTError.liveRecognitionFailed)
 
-        case let .finalTranscript(text):
-            finalizedSegments.append(text)
-
-        case .generationComplete, .turnComplete:
-            guard case .finishing = state else {
-                // A premature end cannot certify audio still queued locally.
+        case let .turnComplete(transcript):
+            guard case .finishing = state, let transcript, !transcript.isEmpty else {
                 transitionToFailed(STTError.emptyTranscript)
                 return
             }
-            transitionToCompleted(finalizedSegments.joined())
+            // A response can race the socket completion for activityEnd.
+            await writerTask?.value
+            transitionToCompleted(transcript)
 
         case let .serverError(code, message):
             let err: Error = code.map { STTError.httpError(statusCode: $0, message: message) }
@@ -547,7 +524,6 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
         guard !socketClosed else { return }
         socketClosed = true
         pendingPCM = Data()
-        finalizedSegments.removeAll()
         deadlineTask?.cancel()
         deadlineTask = nil
         writerTask?.cancel()

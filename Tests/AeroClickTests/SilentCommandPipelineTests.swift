@@ -169,11 +169,12 @@ struct SilentCommandPipelineTests {
         safeTopInset: 37
     )
 
-    private func makeSamplePerception(error: AeroErrorCode? = nil, title: String = "微信") -> CompiledPerception {
+    private func makeSamplePerception(error: AeroErrorCode? = nil, title: String = "微信",
+                                      label: String = "发送") -> CompiledPerception {
         let sendBtn = SoMElement(
             id: 1,
             kind: .btn,
-            label: "发送",
+            label: label,
             source: .ax,
             axFrame: CGRect(x: 800, y: 600, width: 80, height: 32),
             axCenter: CGPoint(x: 840, y: 616),
@@ -678,10 +679,161 @@ struct SilentCommandPipelineTests {
         #expect(driver.typedTexts.isEmpty)
     }
 
+    @Test("滚动的 OCR、前后哈希失败都锁定安全模式", arguments: ["ocr", "before", "after"])
+    @MainActor
+    func p1ScrollFailure(stage: String) async {
+        actor Probe: LocalOCRScanner, ScreenHashProbe {
+            let stage: String
+            var calls = 0
+            init(_ stage: String) { self.stage = stage }
+            func scanActiveWindowOCR() async throws -> LocalOCRScanSnapshot {
+                throw ScreenCaptureError.blackOrTransparentFrame
+            }
+            func captureCurrentFrameHash() async throws -> UInt64? {
+                calls += 1
+                if stage == "after", calls == 1 { return 23 }
+                throw ScreenCaptureError.hashingFailed
+            }
+        }
+        let probe = Probe(stage)
+        let driver = PipelineMockInputDriver()
+        let action: AssistantAction = stage == "ocr" ? .scrollUntilText(query: "目标", maxSteps: 1) : .scrollStep()
+        let pipeline = executionPipeline([[action, .typeText("禁止")]], driver: driver, scanner: probe, hash: probe)
+        _ = await pipeline.executeTranscript("整理当前内容")
+        #expect(pipeline.stateMachine.safeModeReason == (stage == "ocr" ? .screenCaptureBlackFrame : .perceptionFailed))
+        #expect(driver.scrollCount == (stage == "before" ? 0 : 1))
+        #expect(driver.typedTexts.isEmpty)
+    }
+
+    @Test("多次确认的配方仅在最后一步验证，异常锁定，未命中重新感知",
+          arguments: ["pass", "miss", "error"])
+    @MainActor
+    func p1ConfirmedRecipe(outcome: String) async throws {
+        actor Scanner: LocalOCRScanner {
+            let outcome: String
+            let map: SoMElementMap
+            var scans = 0
+            init(_ outcome: String, _ map: SoMElementMap) { self.outcome = outcome; self.map = map }
+            func scanActiveWindowOCR() async throws -> LocalOCRScanSnapshot {
+                scans += 1
+                if outcome == "error" { throw ScreenCaptureError.blackOrTransparentFrame }
+                return LocalOCRScanSnapshot(elementMap: outcome == "pass" ? map : .empty,
+                                            frameHash: nil, ocrElapsedMilliseconds: 0)
+            }
+        }
+        let cmd = "整理当前内容"
+        let recipe = CachedRecipe(key: RecipeKey(bundleIdentifier: "*", intent: cmd), steps: [
+            .action(.typeText("一", highRisk: true)), .action(.typeText("二", highRisk: true)),
+            .verifyOCRContains("发送")
+        ])
+        let driver = PipelineMockInputDriver()
+        let scanner = Scanner(outcome, makeSamplePerception().elementMap)
+        let planner = PipelineMockLLM(responses: [[]])
+        let captures = CounterBox()
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: cmd), aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver, ocrScanner: scanner),
+            hud: MockSilentHUD(), recipeCache: RecipeCache(recipes: [recipe]), displayProvider: { self.display },
+            perceptionProvider: { _ in await captures.increment(); return self.makeSamplePerception() },
+            visionLookProvider: { _, _ in nil }
+        )
+        _ = await pipeline.executeTranscript(cmd)
+        _ = await pipeline.confirmPendingActions()
+        #expect(await scanner.scans == 0)
+        let result = await pipeline.confirmPendingActions()
+        #expect(driver.typedTexts == ["一", "二"])
+        #expect(await scanner.scans == 1)
+        #expect(await planner.callCount == (outcome == "miss" ? 1 : 0))
+        #expect(await captures.count == (outcome == "miss" ? 1 : 0))
+        #expect(pipeline.stateMachine.safeModeReason == (outcome == "error" ? .screenCaptureBlackFrame : nil))
+        switch outcome {
+        case "pass":
+            guard case .recipeExecuted = result else { Issue.record("验证通过应返回配方成功"); return }
+        case "miss": #expect(result == .noActions)
+        default: #expect(result == .failed(AeroErrorCode.screenCaptureBlackFrame.rawValue))
+        }
+    }
+
+    @Test("配方中的高危元素点击绑定本轮快照，确认验证后只记录一次命中")
+    @MainActor
+    func p1ConfirmedRecipeClick() async throws {
+        let cmd = "整理当前内容"
+        let recipe = CachedRecipe(key: RecipeKey(bundleIdentifier: "*", intent: cmd),
+                                  steps: [.action(.clickElement(id: 1, highRisk: true)), .verifyOCRContains("发送")])
+        struct Scanner: LocalOCRScanner {
+            let map: SoMElementMap
+            func scanActiveWindowOCR() async throws -> LocalOCRScanSnapshot {
+                LocalOCRScanSnapshot(elementMap: map, frameHash: nil, ocrElapsedMilliseconds: 0)
+            }
+        }
+        let cacheURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: cacheURL) }
+        let driver = PipelineMockInputDriver()
+        let planner = PipelineMockLLM(responses: [])
+        let scanner = Scanner(map: makeSamplePerception().elementMap)
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: cmd), aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver, ocrScanner: scanner),
+            hud: MockSilentHUD(), recipeCache: RecipeCache(recipes: [recipe]), recipePersistenceURL: cacheURL,
+            displayProvider: { self.display }, perceptionProvider: { _ in self.makeSamplePerception() },
+            visionLookProvider: { _, _ in nil }
+        )
+        _ = await pipeline.executeTranscript(cmd)
+        #expect(driver.clickedPoints.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: cacheURL.path))
+        let confirmation = try #require(pipeline.handleReturnKey())
+        await confirmation.value
+        #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
+        let saved = try RecipeCacheStore.load(from: cacheURL)
+        #expect(saved.lookup(bundleIdentifier: "*", intent: cmd)?.hitCount == 1)
+        #expect(await planner.callCount == 0)
+    }
+
+    @Test("后台规划结束后复核窗口、元素及感知状态", arguments: ["same", "window", "target", "keyboard", "error"])
+    @MainActor
+    func p1BackgroundRefresh(change: String) async {
+        let driver = PipelineMockInputDriver()
+        let calls = CounterBox()
+        let actions: [AssistantAction] = change == "keyboard" ? [.typeText("输入")] : [.typeText("输入"), .clickElement(id: 1)]
+        let pipeline = executionPipeline([actions], driver: driver, slow: true) { _ in
+            await calls.increment()
+            guard await calls.count > 1 else { return self.makeSamplePerception() }
+            return self.makeSamplePerception(error: change == "error" ? .screenCaptureBlackFrame : nil,
+                                             title: change == "window" ? "其他窗口" : "微信",
+                                             label: ["target", "keyboard"].contains(change) ? "付款" : "发送")
+        }
+        #expect(await pipeline.executeTranscript("整理当前内容") == .slowBrainDispatched)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while pipeline.currentTriggerActivity == .busy && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(pipeline.currentTriggerActivity == .idle)
+        #expect(await calls.count == 2)
+        #expect(driver.typedTexts == (change == "same" ? ["输入"] : []))
+        #expect(driver.clickedPoints.count == (change == "same" ? 1 : 0))
+        #expect(pipeline.stateMachine.safeModeReason == (change == "error" ? .screenCaptureBlackFrame : nil))
+    }
+
+    @Test("后台高危键盘动作等待确认期间切换窗口必须停止")
+    @MainActor
+    func p1BackgroundConfirmationRefresh() async throws {
+        let driver = PipelineMockInputDriver()
+        let calls = CounterBox()
+        let pipeline = executionPipeline([[.typeText("禁止", highRisk: true)]], driver: driver, slow: true) { _ in
+            await calls.increment()
+            return self.makeSamplePerception(title: await calls.count <= 2 ? "原窗口" : "新窗口")
+        }
+        _ = await pipeline.executeTranscript("整理当前内容")
+        let deadline = ContinuousClock.now + .seconds(2)
+        while pipeline.currentTriggerActivity == .busy && ContinuousClock.now < deadline { await Task.yield() }
+        let confirmation = try #require(pipeline.handleReturnKey())
+        await confirmation.value
+        #expect(driver.typedTexts.isEmpty)
+        #expect(pipeline.currentTriggerActivity == .idle)
+    }
+
     @Test("Recipe mismatch replans on a fresh screen. A thrown verification scan blocks input",
           arguments: [false, true])
     @MainActor
-    func recipeRefreshesPerception(failedScan: Bool) async {
+    func p1RecipeRefreshesPerception(failedScan: Bool) async {
         actor ScreenProbe: STTProvider, LocalOCRScanner, PureActionLLMProvider {
             let failedScan: Bool
             var verified = false
@@ -691,8 +843,6 @@ struct SilentCommandPipelineTests {
             init(failedScan: Bool) { self.failedScan = failedScan }
 
             func transcribe(wavData: Data) async throws -> STTResult {
-                let deadline = ContinuousClock.now + .seconds(1)
-                while captures.isEmpty, ContinuousClock.now < deadline { await Task.yield() }
                 return STTResult(text: "微信搜张三", provider: .cloudGemini)
             }
 
@@ -734,10 +884,11 @@ struct SilentCommandPipelineTests {
         await pipeline.endListeningAndExecute()?.value
         #expect(await probe.verified)
         if failedScan {
+            #expect(await probe.captures.isEmpty)
             #expect(await probe.planned.isEmpty)
             #expect(pipeline.stateMachine.safeModeReason == .screenCaptureBlackFrame)
         } else {
-            #expect(await probe.captures == ["before", "after"])
+            #expect(await probe.captures == ["after"])
             #expect(await probe.planned == ["after"])
         }
     }
