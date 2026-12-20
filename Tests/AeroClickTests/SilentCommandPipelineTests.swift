@@ -170,7 +170,7 @@ struct SilentCommandPipelineTests {
     )
 
     private func makeSamplePerception(error: AeroErrorCode? = nil, title: String = "微信",
-                                      label: String = "发送", bundle: String = "com.tencent.xinWeChat") -> CompiledPerception {
+                                      frameHash: UInt64? = nil, label: String = "发送", bundle: String = "com.tencent.xinWeChat") -> CompiledPerception {
         let sendBtn = SoMElement(
             id: 1,
             kind: .btn,
@@ -194,7 +194,7 @@ struct SilentCommandPipelineTests {
             fusedElementCount: 1,
             ocrElapsedMilliseconds: 8,
             axTimedOutOrUnavailable: false,
-            perceptionError: error
+            frameHash: frameHash, perceptionError: error
         )
     }
 
@@ -1582,5 +1582,175 @@ struct SilentCommandPipelineTests {
         #expect(await llm.callCount == 1)
         #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
         #expect(hud.entries.allSatisfy { !$0.text.contains("目标应用不存在") })
+    }
+}
+
+extension SilentCommandPipelineTests {
+    @Test func doneIsTerminalOnly() throws {
+        #expect(try PureActionJSONParser.parse(#"[{"action":"done"}]"#).isEmpty)
+        #expect(try PureActionJSONParser.parse(#"[{"action":" DONE "}]"#).isEmpty)
+        #expect(throws: AIProviderError.self) {
+            try PureActionJSONParser.parse(#"[{"action":"done"},{"action":"typeText","text":"blocked"}]"#)
+        }
+        #expect(throws: AIProviderError.self) {
+            try PureActionJSONParser.parse(#"[{"action":"DONE"},{"action":"wait","milliseconds":100}]"#)
+        }
+    }
+
+    @MainActor @Test func multiStepAllowsLookOnNewScreenAndNotchEmergencyStopCancelsLoop() async throws {
+        // 1. Cross-screen look: screen 1 looks -> types "1" -> screen 2 looks -> types "2" -> screen 3 done
+        let scans = CounterBox()
+        let driver = PipelineMockInputDriver()
+        let planner = PipelineMockLLM(responses: [
+            [.look(roi: nil)],
+            [.typeText("1")],
+            [.look(roi: nil)],
+            [.typeText("2")],
+            [],
+        ])
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            perceptionProvider: { _ in
+                await scans.increment()
+                let index = await scans.count
+                return self.makeSamplePerception(title: "step \(index)", frameHash: UInt64(index) << 40)
+            },
+            visionLookProvider: { _, _ in Data([1, 2, 3]) }
+        )
+        let result = await pipeline.executeTranscript("跨界面多步操作直到完成")
+        #expect(result == .llmExecuted(actionCount: 2, usedVisionLook: true))
+        #expect(driver.typedTexts == ["1", "2"])
+        #expect(await planner.callCount == 5)
+        #expect(pipeline.stateMachine.phase == .idle)
+
+        // 2. Notch capsule click (emergencyStop) cancels an in-flight multi-step loop immediately
+        let pause = ExecutionPause()
+        let stopScans = CounterBox()
+        let stopDriver = PipelineMockInputDriver()
+        let stopPipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: PipelineMockLLM(responses: [[.typeText("1")], [.typeText("2")]]),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: stopDriver),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            perceptionProvider: { _ in
+                await stopScans.increment()
+                let index = await stopScans.count
+                if index == 2 { await pause.suspend() }
+                return self.makeSamplePerception(title: "stop \(index)", frameHash: UInt64(index))
+            },
+            visionLookProvider: { _, _ in nil }
+        )
+        let task = Task { await stopPipeline.executeTranscript("执行两步并允许中途点击胶囊急停") }
+        try await pause.waitForSuspension()
+        #expect(stopPipeline.handleEscapeKey())
+        await pause.resume()
+        #expect(await task.value == .cancelled)
+        #expect(stopDriver.typedTexts == ["1"])
+        #expect(stopPipeline.stateMachine.phase == .idle)
+    }
+
+    @Test(arguments: ["done", "limit", "unchanged", "escape", "replay", "confirmed", "safeMode", "mouse"])
+    @MainActor func boundedPlanning(scenario: String) async throws {
+        @MainActor final class Pointer: MouseLocationProviding {
+            var point = CGPoint.zero
+            func currentMouseAXLocation() -> CGPoint? { point }
+        }
+        let pointer = Pointer()
+        let pause = ExecutionPause()
+        let scans = CounterBox()
+        let driver = PipelineMockInputDriver()
+        var plans = (1...6).map { [AssistantAction.typeText(String($0))] }
+        if scenario == "done" || scenario == "confirmed" { plans[2] = [] }
+        if scenario == "confirmed" { plans[0] = [.clickElement(id: 1)] }
+        if scenario == "replay" { plans[1] = [.typeText("1", highRisk: true)] }
+        let planner = PipelineMockLLM(responses: plans)
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver,
+                                           mouseLocationProvider: scenario == "mouse" ? pointer : nil),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            perceptionProvider: { _ in
+                await scans.increment()
+                let index = await scans.count
+                if index == 2 && scenario == "escape" { await pause.suspend() }
+                if index == 2 && scenario == "mouse" { await MainActor.run { pointer.point.x = 25 } }
+                let title = scenario == "unchanged" || scenario == "confirmed" ? "same" : "screen \(index)"
+                return self.makeSamplePerception(error: scenario == "safeMode" && index == 2 ? .perceptionFailed : nil,
+                                                 title: title, frameHash: scenario == "confirmed" && index >= 4 ? .max : 0)
+            }, visionLookProvider: { _, _ in nil }
+        )
+        let task = Task { await pipeline.executeTranscript("整理当前内容并继续下一步") }
+        if scenario == "escape" {
+            try await pause.waitForSuspension()
+            #expect(pipeline.handleEscapeKey())
+            await pause.resume()
+        }
+        var result = await task.value
+        switch scenario {
+        case "done", "confirmed":
+            if scenario == "confirmed" {
+                #expect(pipeline.stateMachine.phase == .confirming)
+                result = await pipeline.confirmPendingActions()
+                #expect(driver.clickedPoints.count == 1)
+            }
+            #expect(result == .llmExecuted(actionCount: 2, usedVisionLook: false))
+            #expect(await planner.callCount == 3)
+            #expect(driver.typedTexts == (scenario == "confirmed" ? ["2"] : ["1", "2"]))
+        case "limit":
+            #expect(await planner.callCount == 5)
+            #expect(driver.typedTexts.count == 5)
+            #expect(result == .failed("planningLimit"))
+        case "unchanged":
+            #expect(await planner.callCount == 2)
+            #expect(driver.typedTexts == ["1", "2"])
+            #expect(result == .failed("unchangedWindow"))
+        case "replay":
+            #expect(result == .failed("repeatedAction"))
+            #expect(driver.typedTexts == ["1"])
+        case "safeMode":
+            #expect(pipeline.stateMachine.isSafeModeActive)
+            #expect(driver.typedTexts == ["1"])
+        default:
+            #expect(result == .cancelled)
+            #expect(driver.typedTexts == ["1"])
+        }
+        #expect(pipeline.stateMachine.phase == .idle)
+    }
+}
+
+extension SilentCommandPipelineTests {
+    @MainActor @Test(arguments: ["foreground", "return", "window"])
+    func loopTargetGuard(scenario: String) async throws {
+        let driver = PipelineMockInputDriver()
+        let scans = CounterBox()
+        let action: AssistantAction = switch scenario {
+        case "return": .hotkey(key: "return")
+        case "window": .clickElement(id: 1)
+        default: .typeText("blocked")
+        }
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: PipelineMockLLM(responses: [[action]]),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            activeBundleProvider: { scenario == "foreground" ? "com.example.other" : "com.tencent.xinWeChat" },
+            perceptionProvider: { _ in
+                await scans.increment()
+                let index = await scans.count
+                return self.makeSamplePerception(frameHash: scenario == "window" && index > 1 ? .max : 0)
+            }, visionLookProvider: { _, _ in nil }
+        )
+        let result = await pipeline.executeTranscript("整理当前内容并继续下一步")
+        if scenario == "foreground" {
+            #expect(result == .cancelled)
+        } else {
+            #expect(pipeline.stateMachine.phase == .confirming)
+            if scenario == "window" { #expect(await pipeline.confirmPendingActions() == .cancelled) }
+        }
+        #expect(driver.keys.isEmpty && driver.typedTexts.isEmpty && driver.clickedPoints.isEmpty)
     }
 }

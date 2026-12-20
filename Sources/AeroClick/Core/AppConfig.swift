@@ -80,6 +80,7 @@ public struct RoutingConfig: Codable, Sendable, Equatable {
 
 public enum SecretSource: String, Codable, Sendable, Equatable {
     case keychain
+    case file
     case config
     case env
     case missing
@@ -184,6 +185,7 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
 }
 
 public struct AppConfig: Codable, Sendable, Equatable {
+    public var preferSecretsFile: Bool?
     public var interactionMode: ExecutionSafetyMode
     // Gemini is the single-provider mode. Keep legacy overrides intact on disk.
     public var effectiveTextProvider: AIProviderKind {
@@ -267,6 +269,10 @@ public enum AppConfigStore: Sendable {
         defaultConfigDirectoryURL.appendingPathComponent("config.json", isDirectory: false)
     }
 
+    public static var defaultSecretsFileURL: URL {
+        defaultConfigDirectoryURL.appendingPathComponent("secrets.json", isDirectory: false)
+    }
+
     public static func load(from url: URL = defaultConfigURL) throws -> AppConfig {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .default
@@ -302,6 +308,7 @@ public enum AppConfigStore: Sendable {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(config)
             try data.write(to: url, options: .atomic)
+            invalidateSecretCache()
         } catch {
             throw AppConfigError.ioFailed(error.localizedDescription)
         }
@@ -326,9 +333,34 @@ public enum AppConfigStore: Sendable {
         return NSClassFromString("XCTestCase") != nil
     }
 
-    /// Production default reads macOS Keychain; test runtime isolates into an empty InMemorySecretStore.
+    /// Single-layer process caches so Keychain `SecItemCopyMatching` runs at most once per account per process.
+    private static let processFileBackedStore = CachedSecretStore(
+        base: KeychainSecretStore(),
+        file: defaultSecretsFileURL
+    )
+    private static let processKeychainOnlyStore = CachedSecretStore(
+        base: KeychainSecretStore(),
+        file: nil
+    )
+
     public static var defaultSecretStore: any SecretStore {
-        isRunningTests ? InMemorySecretStore() : KeychainSecretStore()
+        secretStore(preferSecretsFile: true)
+    }
+
+    public static func secretStore(preferSecretsFile: Bool) -> any SecretStore {
+        guard !isRunningTests else { return InMemorySecretStore() }
+        return preferSecretsFile ? processFileBackedStore : processKeychainOnlyStore
+    }
+
+    /// Invalidates cached secrets after config updates or explicit reloads.
+    public static func invalidateSecretCache(account: String? = nil) {
+        if let account {
+            processFileBackedStore.invalidate(account: account)
+            processKeychainOnlyStore.invalidate(account: account)
+        } else {
+            processFileBackedStore.invalidateAll()
+            processKeychainOnlyStore.invalidateAll()
+        }
     }
 
     /// Writes a secret into the secret store (e.g., macOS Keychain) without erasing plaintext fields in config.json.
@@ -364,14 +396,13 @@ public enum AppConfigStore: Sendable {
         let trimmedRaw = nonEmpty(rawValue)
         let referencedVar = trimmedRaw.flatMap(extractEnvVarName(from:))
 
-        // 1. Keychain (highest priority): check explicit envVar account first, then referenced $VAR account.
-        if let account = trimmedEnvVar, let fromKeychain = nonEmpty(secretStore.read(account: account)) {
-            return ResolvedSecret(value: fromKeychain, source: .keychain)
-        }
-        if let refAccount = referencedVar, refAccount != trimmedEnvVar,
-           let fromKeychain = nonEmpty(secretStore.read(account: refAccount))
-        {
-            return ResolvedSecret(value: fromKeychain, source: .keychain)
+        for account in [trimmedEnvVar, referencedVar == trimmedEnvVar ? nil : referencedVar].compactMap({ $0 }) {
+            if let store = secretStore as? CachedSecretStore {
+                let hit = store.resolve(account)
+                if hit.value != nil { return hit }
+            } else if let value = nonEmpty(secretStore.read(account: account)) {
+                return ResolvedSecret(value: value, source: .keychain)
+            }
         }
 
         // 2. config.json direct value (or explicit $VAR reference into env).

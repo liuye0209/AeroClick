@@ -615,6 +615,7 @@ public struct CGEventInputDriver: SystemInputDriver {
 /// Shared only by the steps and confirmations of a single local plan.
 @MainActor
 final class ExecutionProgress {
+    var expectedCursor: CGPoint?
     var hasSideEffects = false
 }
 
@@ -951,7 +952,7 @@ public final class ActionExecutor {
     private static let highRiskLabelKeywords = [
         "发送", "确认", "允许", "删除", "彻底删除", "清空", "销毁", "卸载",
         "付款", "支付", "转账", "确认付款", "立即支付", "下单", "结算",
-        "delete", "remove", "erase", "uninstall", "pay", "payment", "purchase", "transfer", "checkout",
+        "send", "confirm", "allow", "delete", "remove", "erase", "uninstall", "pay", "payment", "purchase", "transfer", "checkout",
     ]
 
     public static func highRiskReason(
@@ -1039,9 +1040,10 @@ public final class ActionExecutor {
 
         var executedCount = 0
         var downgradedCount = 0
-        var expectedCursorLocation = mouseLocationProvider?.currentMouseAXLocation()
+        var expectedCursorLocation = progress.expectedCursor ?? mouseLocationProvider?.currentMouseAXLocation()
 
         defer {
+            progress.expectedCursor = expectedCursorLocation
             if Task.isCancelled { stateMachine.emergencyStop() }
         }
         for (index, action) in actions.enumerated() {
@@ -1138,6 +1140,14 @@ public final class ActionExecutor {
         case .look, .point, .box, .arrow, .caption, .wait:
             return false
         }
+    }
+
+    func beginTracking(_ progress: ExecutionProgress) {
+        progress.expectedCursor = mouseLocationProvider?.currentMouseAXLocation()
+    }
+
+    func userMoved(_ progress: ExecutionProgress) -> Bool {
+        detectUserMouseMovement(from: progress.expectedCursor) != nil
     }
 
     private func detectUserMouseMovement(from baseline: CGPoint?) -> Double? {

@@ -284,3 +284,165 @@ struct AppConfigTests {
         #expect(store.read(account: "DEEPSEEK_API_KEY") == nil)
     }
 }
+
+extension AppConfigTests {
+    @Test func geminiHeaderAndFileRedaction() {
+        for input in [#"{"GEMINI_API_KEY":"fixtureValue"}"#, #"{"geminiApiKey":"fixtureValue"}"#,
+                      "X-Goog-Api-Key: fixtureValue", "x-goog-api-key = 'fixtureValue'", "?key=fixtureValue&alt=json",
+                      #"{"x-goog-api-key":"fixtureValue"}"#] {
+            #expect(!DiagnosticReportRedactor.redact(input).contains("fixtureValue"))
+        }
+    }
+
+    @Test func filePreferenceDecodes() throws {
+        var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(AppConfig.default)) as? [String: Any])
+        object["preferSecretsFile"] = false
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: JSONSerialization.data(withJSONObject: object))
+        let result = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [String: Any])
+        #expect(result["preferSecretsFile"] as? Bool == false)
+    }
+}
+
+extension AppConfigTests {
+    @Test func cachedReadsAndMutationInvalidation() throws {
+        let base = InMemorySecretStore()
+        let store = CachedSecretStore(base: base)
+        let account = "fixture"
+        #expect(store.read(account: account) == nil)
+        try base.write("first", account: account)
+        #expect(store.read(account: account) == "first")
+        try base.delete(account: account)
+        #expect(store.read(account: account) == "first")
+        try store.write("second", account: account)
+        #expect(store.read(account: account) == "second")
+        try store.delete(account: account)
+        #expect(store.read(account: account) == nil)
+    }
+
+    @Test func privateFilePriorityAndPermissions() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("secrets.json")
+        let account = "GEMINI_API_KEY"
+        let base = InMemorySecretStore()
+        try base.write("fallback", account: account)
+        try GeminiSecretFile.write("fixture", to: url)
+        try GeminiSecretFile.write("updated", to: url)
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        #expect(attrs[.posixPermissions] as? Int == 0o600)
+        func resolve(_ prefer: Bool) -> ResolvedSecret {
+            let store = CachedSecretStore(base: base, file: prefer ? url : nil)
+            return AppConfigStore.resolveSecretWithSource(nil, envVar: account, environment: [:], secretStore: store)
+        }
+        #expect(resolve(true).value == "updated")
+        #expect(resolve(true).source.rawValue == "file")
+        #expect(resolve(false).value == "fallback")
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        #expect(resolve(true).value == "fallback")
+    }
+
+    @Test func secretFileStorePermissiveWarningAndAlias() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("secrets.json")
+
+        // Write via alias key with 0600 permissions
+        try Data(#"{"geminiApiKey":"alias-secret-value"}"#.utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+
+        var warnedModes: [UInt16] = []
+        let resolvedAlias = SecretFileStore.read(
+            account: "GEMINI_API_KEY",
+            from: url,
+            onInsecurePermissions: { warnedModes.append($0) }
+        )
+        #expect(resolvedAlias == "alias-secret-value")
+        #expect(warnedModes.isEmpty)
+
+        // Widening permissions to 0644 must trigger warning and reject file
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        let rejected = SecretFileStore.read(
+            account: "GEMINI_API_KEY",
+            from: url,
+            onInsecurePermissions: { warnedModes.append($0) }
+        )
+        #expect(rejected == nil)
+        #expect(warnedModes == [0o644])
+    }
+
+    @Test func cachedSecretStoreHitsBaseOnceAndSupportsExplicitInvalidation() throws {
+        final class CountingSecretStore: SecretStore, @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [String: String]
+            private(set) var readCount = 0
+
+            init(_ initial: [String: String]) { values = initial }
+            func read(account: String) -> String? {
+                lock.withLock {
+                    readCount += 1
+                    return values[account]
+                }
+            }
+            func write(_ value: String, account: String) throws {
+                lock.withLock { values[account] = value }
+            }
+            func delete(account: String) throws {
+                _ = lock.withLock { values.removeValue(forKey: account) }
+            }
+        }
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("secrets.json")
+
+        let base = CountingSecretStore(["GEMINI_API_KEY": "keychain-v1"])
+        let store = CachedSecretStore(base: base, file: url)
+
+        // First read hits base once, second read served from process cache (no extra Keychain query)
+        #expect(store.read(account: "GEMINI_API_KEY") == "keychain-v1")
+        #expect(store.read(account: "GEMINI_API_KEY") == "keychain-v1")
+        #expect(base.readCount == 1)
+
+        // Writing a 0600 secrets.json then explicitly invalidating picks up the new file immediately
+        try SecretFileStore.write("file-v2", account: "GEMINI_API_KEY", to: url)
+        #expect(store.read(account: "GEMINI_API_KEY") == "keychain-v1")
+        store.invalidate(account: "GEMINI_API_KEY")
+        let afterAccountInvalidate = store.resolve("GEMINI_API_KEY")
+        #expect(afterAccountInvalidate == ResolvedSecret(value: "file-v2", source: .file))
+        #expect(base.readCount == 1)
+
+        // Updating secrets.json + invalidateAll refreshes cache
+        try SecretFileStore.write("file-v3", account: "GEMINI_API_KEY", to: url)
+        store.invalidateAll()
+        #expect(store.resolve("GEMINI_API_KEY") == ResolvedSecret(value: "file-v3", source: .file))
+    }
+
+    @Test func diagnosticReportBuilderRedactsGeminiSecretsEndToEnd() {
+        var config = AppConfig.default
+        config.voice.sttEndpointURL = "https://generativelanguage.googleapis.com/v1beta?key=AIzaSyTestSecretToken123456"
+        let dryRun = DryRunEvaluationResult(
+            command: "x-goog-api-key: SecretHeader999 geminiApiKey=SecretField888",
+            matchedStage: .requiresPerception,
+            summary: "ok"
+        )
+        let report = DiagnosticReportBuilder.buildReport(
+            bundleIdentifier: "com.local.aeroclick",
+            bundlePath: "/Users/test/Applications/AeroClick.app",
+            startupError: nil,
+            signingEvaluation: nil,
+            permissions: PermissionSnapshot(accessibilityGranted: true, screenRecordingGranted: true, microphoneGranted: true),
+            pendingRecheckReport: nil,
+            safeModeReason: nil,
+            eventTaps: [],
+            audioDevice: AudioInputDeviceInfo(deviceID: 1, name: "Built-in Mic", nominalSampleRate: 48000, inputChannelCount: 1),
+            micResult: nil,
+            screenResult: nil,
+            dryRunResult: dryRun,
+            config: config
+        )
+        #expect(!report.contains("AIzaSyTestSecretToken123456"))
+        #expect(!report.contains("SecretHeader999"))
+        #expect(!report.contains("SecretField888"))
+        #expect(report.contains("[REDACTED]"))
+    }
+}

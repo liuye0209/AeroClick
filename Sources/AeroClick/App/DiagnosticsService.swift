@@ -234,6 +234,7 @@ public enum DiagnosticDryRunEvaluator: Sendable {
 /// Scrubs API keys, bearer tokens, and secret key-value fields before copying diagnostic reports.
 public enum DiagnosticReportRedactor: Sendable {
     private static let patterns: [(regex: String, replacement: String)] = [
+        (#"(?i)((?:\b(?:x-goog-api-key|gemini[_-]?api[_-]?key)|[?&]key)["']?\s*[:=]\s*["']?)[^\s"',;&}]+"#, "$1[REDACTED]"),
         (#"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\"']+"#, "$1[REDACTED]"),
         (#"(?i)(Bearer\s+)[A-Za-z0-9._\-]{8,}"#, "$1[REDACTED]"),
         (#"(?i)(\"(?:apiKey|sttAPIKey|token|secret|password)\"\s*:\s*\")[^\"]*(\")"#, "$1[REDACTED]$2"),

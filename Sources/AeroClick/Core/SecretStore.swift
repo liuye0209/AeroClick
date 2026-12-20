@@ -157,3 +157,63 @@ public final class InMemorySecretStore: SecretStore, @unchecked Sendable {
         lock.unlock()
     }
 }
+
+final class CachedSecretStore: SecretStore, @unchecked Sendable {
+    private let base: any SecretStore
+    private let file: URL?
+    private let lock = NSLock()
+    private var cache: [String: ResolvedSecret] = [:]
+
+    init(base: any SecretStore, file: URL? = nil) {
+        self.base = base
+        self.file = file
+    }
+
+    func resolve(_ account: String) -> ResolvedSecret {
+        let key = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return ResolvedSecret(value: nil, source: .missing) }
+        return lock.withLock {
+            if let hit = cache[key] { return hit }
+            let hit: ResolvedSecret
+            if let file, key == SecretFileStore.defaultAccount, let value = SecretFileStore.read(account: key, from: file) {
+                hit = ResolvedSecret(value: value, source: .file)
+            } else if let value = base.read(account: key), !value.isEmpty {
+                hit = ResolvedSecret(value: value, source: .keychain)
+            } else {
+                return ResolvedSecret(value: nil, source: .missing)
+            }
+            cache[key] = hit
+            return hit
+        }
+    }
+
+    func invalidate(account: String) {
+        let key = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        lock.withLock {
+            _ = cache.removeValue(forKey: key)
+        }
+    }
+
+    func invalidateAll() {
+        lock.withLock {
+            cache.removeAll()
+        }
+    }
+
+    func read(account: String) -> String? { resolve(account).value }
+
+    func write(_ value: String, account: String) throws {
+        try lock.withLock {
+            try base.write(value, account: account)
+            cache.removeValue(forKey: account.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    func delete(account: String) throws {
+        try lock.withLock {
+            try base.delete(account: account)
+            cache.removeValue(forKey: account.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+}

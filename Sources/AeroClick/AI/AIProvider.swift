@@ -97,6 +97,11 @@ public enum PureActionJSONParser: Sendable {
             throw AIProviderError.invalidActionJSON("Expected pure JSON action array")
         }
 
+        if wireActions.count == 1,
+           wireActions[0].action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "done"
+        {
+            return []
+        }
         return try wireActions.map(convert)
     }
 

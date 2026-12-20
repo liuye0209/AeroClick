@@ -376,7 +376,7 @@ struct ActionExecutorTests {
         #expect(values == Array(repeating: CGEventInputDriver.eventMarker, count: 12))
     }
 
-    @Test(arguments: ["发送", "确认", "允许"])
+    @Test(arguments: ["发送", "确认", "允许", "Send", "Confirm", "Allow"])
     @MainActor
     func sensitiveButtonNeedsConfirmation(label: String) {
         let element = SoMElement(id: 7, kind: .btn, label: label, source: .ax,

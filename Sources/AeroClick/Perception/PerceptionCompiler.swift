@@ -169,6 +169,7 @@ public struct CompiledPerception: Sendable, Equatable {
     public let fusedElementCount: Int
     public let ocrElapsedMilliseconds: Double
     public let axTimedOutOrUnavailable: Bool
+    public let frameHash: UInt64?
     public let perceptionError: AeroErrorCode?
 
     public init(
@@ -184,6 +185,7 @@ public struct CompiledPerception: Sendable, Equatable {
         fusedElementCount: Int,
         ocrElapsedMilliseconds: Double,
         axTimedOutOrUnavailable: Bool,
+        frameHash: UInt64? = nil,
         perceptionError: AeroErrorCode? = nil
     ) {
         self.appName = appName
@@ -198,6 +200,7 @@ public struct CompiledPerception: Sendable, Equatable {
         self.fusedElementCount = fusedElementCount
         self.ocrElapsedMilliseconds = ocrElapsedMilliseconds
         self.axTimedOutOrUnavailable = axTimedOutOrUnavailable
+        self.frameHash = frameHash
         self.perceptionError = perceptionError
     }
 
@@ -234,6 +237,7 @@ public enum PerceptionCompiler: Sendable {
         display: DisplayBounds,
         policy: PerceptionCompilerPolicy = .default,
         axTimedOutOrUnavailable: Bool = false,
+        frameHash: UInt64? = nil,
         perceptionError: AeroErrorCode? = nil
     ) -> CompiledPerception {
         let displayAXFrame = CoordinateMapper.displayAXFrame(for: display)
@@ -329,6 +333,7 @@ public enum PerceptionCompiler: Sendable {
             fusedElementCount: elements.count,
             ocrElapsedMilliseconds: ocrResult.elapsedMilliseconds,
             axTimedOutOrUnavailable: axTimedOutOrUnavailable,
+            frameHash: frameHash,
             perceptionError: perceptionError ?? (elements.isEmpty ? .perceptionFailed : nil)
         )
     }
@@ -395,7 +400,8 @@ public enum PerceptionCompiler: Sendable {
                 try await VisionOCR.recognizeActiveWindow(
                     excludingWindowID: excludingWindowID,
                     display: display,
-                    maxLongEdge: ScreenCapturer.defaultOCRMaxLongEdge
+                    maxLongEdge: ScreenCapturer.defaultOCRMaxLongEdge,
+                    computeFrameHash: true
                 )
             }
         }()
@@ -421,7 +427,8 @@ public enum PerceptionCompiler: Sendable {
             display: display,
             policy: policy,
             axTimedOutOrUnavailable: rawAX == nil,
-            perceptionError: perceptionError
+            frameHash: ocrScan?.frameHash,
+            perceptionError: perceptionError ?? (includeOCR && ocrScan?.frameHash == nil ? .perceptionFailed : nil)
         )
     }
 

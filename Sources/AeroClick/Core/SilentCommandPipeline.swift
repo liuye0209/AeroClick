@@ -188,20 +188,6 @@ public final class SilentCommandPipeline {
     private var recipeCache: RecipeCache
     private let recipePersistenceURL: URL?
 
-    private struct ConfirmationWindow: Sendable, Equatable {
-        let bundle: String?
-        let app: String
-        let title: String?
-        let frame: CGRect
-
-        init(_ perception: CompiledPerception) {
-            bundle = perception.bundleIdentifier
-            app = perception.appName
-            title = perception.windowTitle
-            frame = perception.windowAXFrame
-        }
-    }
-
     private struct PendingRecipe: Sendable {
         let match: RecipeMatch
         let transcript: String
@@ -215,16 +201,19 @@ public final class SilentCommandPipeline {
         let hudSummary: String?
         let window: ConfirmationWindow?
         let target: SoMElement?
+        let loop: MultiStepExecutionCoordinator?
         let recipe: PendingRecipe?
         let trace = TurnLatency.current
 
         init(actions: [AssistantAction], display: DisplayBounds, reason: String, hudSummary: String?,
-             window: ConfirmationWindow? = nil, map: SoMElementMap = .empty, recipe: PendingRecipe? = nil) {
+             window: ConfirmationWindow? = nil, map: SoMElementMap = .empty, recipe: PendingRecipe? = nil,
+             loop: MultiStepExecutionCoordinator? = nil) {
             self.actions = actions
             self.display = display
             self.reason = reason
             self.hudSummary = hudSummary
             self.window = window
+            self.loop = loop
             self.recipe = recipe
             if case let .clickElement(id, _, _) = actions.first {
                 target = map.element(for: id)
@@ -670,7 +659,7 @@ public final class SilentCommandPipeline {
 
     private func confirm(_ pending: PendingConfirmation) async -> SilentCommandResult {
         executingTrace = pending.trace
-        let progress = pending.recipe?.progress ?? ExecutionProgress()
+        let progress = pending.loop?.progress ?? pending.recipe?.progress ?? ExecutionProgress()
         let turnID = activeTurnID
         var current: Bool { !Task.isCancelled && activeTurnID == turnID }
         pendingConfirmation = nil
@@ -707,6 +696,7 @@ public final class SilentCommandPipeline {
                 }
                 guard displayProvider() == pending.display,
                       foreground == nil || foreground == fresh.bundleIdentifier,
+                      pending.loop?.matchesApprovalFrame(fresh) != false,
                       window == ConfirmationWindow(fresh), unchanged else {
                     stateMachine.resetToIdle()
                     hud.showStatus("目标已变化，请重新发出指令", durationSeconds: Self.failureHUDDurationSeconds)
@@ -721,6 +711,9 @@ public final class SilentCommandPipeline {
                     return await finishRecipe(recipe.match, progress: progress, transcript: recipe.transcript, turnID: turnID,
                                               sttMs: 0, sttMode: "confirmed_recipe", turnStart: stageStart)
                 }
+                if let loop = pending.loop, loop.resumeAfterApproval(executedCount) {
+                    return await runLoop(loop, display: pending.display, turnID: turnID)
+                }
                 let summary = pending.hudSummary ?? Self.summaryHUD(for: pending.actions)
                 hud.showStatus(summary, durationSeconds: Self.defaultHUDDurationSeconds)
                 return .llmExecuted(actionCount: executedCount, usedVisionLook: false)
@@ -730,7 +723,7 @@ public final class SilentCommandPipeline {
                     display: pending.display,
                     reason: reason,
                     hudSummary: pending.hudSummary,
-                    window: pending.window, map: actionExecutor.currentElementMap, recipe: pending.recipe
+                    window: pending.window, map: actionExecutor.currentElementMap, recipe: pending.recipe, loop: pending.loop
                 )
                 hud.showStatus("⚠️ 需确认: \(reason) (↵ 放行 / Esc 取消)", durationSeconds: nil)
                 return .awaitingConfirmation(reason: reason)
@@ -1309,128 +1302,65 @@ public final class SilentCommandPipeline {
             return .slowBrainDispatched
         }
 
-        // Stage 4: Fast-Brain Local Perception Compiler (SoM) + Pure-Action LLM
+        return await runLoop(MultiStepExecutionCoordinator(transcript), display: display, turnID: turnID)
+    }
+
+    private func runLoop(_ loop: MultiStepExecutionCoordinator, display: DisplayBounds, turnID: UUID) async -> SilentCommandResult {
+        var current: Bool { !Task.isCancelled && activeTurnID == turnID }
         let stageStart = ContinuousClock.now
-        var usedVisionLook = false
-        var failureStage = "planningFailed"
         do {
             stateMachine.resetToIdle()
-            try? stateMachine.transition(to: .thinking)
-
-            let perceiveStart = ContinuousClock.now
-            let perception = await perceptionProvider(display)
-            TurnLatency.current?.record("perceptionMs", since: perceiveStart)
-            let perceiveMs = Self.elapsedMilliseconds(since: perceiveStart)
+            try stateMachine.transition(to: .thinking)
+            let outcome = try await loop.run(
+                display: display, planner: aiProvider, executor: actionExecutor,
+                automate: stateMachine.safetyMode == .execute, foreground: activeBundleProvider,
+                perceive: perceptionProvider, look: visionLookProvider,
+                validate: {
+                    guard current, self.displayProvider() == display else { throw CancellationError() }
+                    if self.stateMachine.phase == .idle { try self.stateMachine.transition(to: .thinking) }
+                }, execute: { actions in
+                    try await self.executeBatch(actions, on: display, progress: loop.progress)
+                })
             guard current else { return .cancelled }
-            if let perceptionError = perception.perceptionError {
-                enterSafeMode(reason: perceptionError)
-                hud.showStatus("⚠️ 安全模式 [\(perceptionError.rawValue)] 已禁用点击", durationSeconds: 3.5)
-                return .failed(perceptionError.rawValue)
-            }
-            let llmStart = ContinuousClock.now
-            var actions = try await aiProvider.planActions(
-                userCommand: transcript,
-                perception: perception,
-                optionalVisionJPEG: nil
-            )
-            guard current else { return .cancelled }
-
-            if let lookROI = Self.extractVisionLookROI(from: actions) {
-                usedVisionLook = true
-                failureStage = "visionFailed"
-                let jpegData: Data?
-                do {
-                    let lookStart = ContinuousClock.now
-                    defer { TurnLatency.current?.record("perceptionMs", since: lookStart) }
-                    jpegData = try await visionLookProvider(lookROI, display)
-                } catch ScreenCaptureError.blackOrTransparentFrame {
-                    guard current else { return .cancelled }
-                    enterSafeMode(reason: .screenCaptureBlackFrame)
-                    hud.showStatus("⚠️ 安全模式 [SCREEN_CAPTURE_BLACK_FRAME] 已禁用点击", durationSeconds: 3.5)
-                    return .failed(AeroErrorCode.screenCaptureBlackFrame.rawValue)
-                }
-                guard current else { return .cancelled }
-                failureStage = "planningFailed"
-                let replanned = try await aiProvider.planActions(
-                    userCommand: transcript,
-                    perception: perception,
-                    optionalVisionJPEG: jpegData
-                )
-                guard current else { return .cancelled }
-                actions = replanned.filter { action in
-                    if case .look = action { return false }
-                    return true
-                }
-                if !replanned.isEmpty, actions.isEmpty {
-                    stateMachine.resetToIdle()
-                    hud.showStatus("已补看一次，仍无法确定操作，已停止", durationSeconds: Self.failureHUDDurationSeconds)
-                    return .noActions
-                }
-            }
-            let llmMs = Self.elapsedMilliseconds(since: llmStart)
-
-            guard !actions.isEmpty else {
-                let totalMs = Self.elapsedMilliseconds(since: turnStart)
-                AeroLogger.trigger.info(
-                    "Pipeline timing: via=llm_empty sttMs=\(sttMs, privacy: .public) perceiveMs=\(perceiveMs, privacy: .public) planningWithLookMs=\(llmMs, privacy: .public) totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
-                )
-                stateMachine.resetToIdle()
-                hud.showStatus("无可执行动作", durationSeconds: Self.defaultHUDDurationSeconds)
-                return .noActions
-            }
-
-            failureStage = "actionFailed"
-            actionExecutor.updateElementMap(perception.elementMap)
-            let outcome = try await executeBatch(actions, on: display)
-            guard current else { return .cancelled }
-
-            switch outcome {
-            case let .completed(executedCount, _):
-                let totalMs = Self.elapsedMilliseconds(since: turnStart)
-                AeroLogger.trigger.info(
-                    "Pipeline timing: via=llm sttMs=\(sttMs, privacy: .public) perceiveMs=\(perceiveMs, privacy: .public) planningWithLookMs=\(llmMs, privacy: .public) totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public) vision=\(usedVisionLook, privacy: .public)"
-                )
-                hud.showStatus(Self.summaryHUD(for: actions), durationSeconds: Self.defaultHUDDurationSeconds)
-                return .llmExecuted(actionCount: executedCount, usedVisionLook: usedVisionLook)
-            case let .awaitingConfirmation(_, pendingActions, reason):
+            if case let .confirm(actions, reason, window) = outcome {
                 pendingConfirmation = PendingConfirmation(
-                    actions: pendingActions,
-                    display: display,
-                    reason: reason,
-                    hudSummary: Self.summaryHUD(for: actions),
-                    window: ConfirmationWindow(perception), map: actionExecutor.currentElementMap
+                    actions: actions, display: display, reason: reason, hudSummary: Self.summaryHUD(for: actions),
+                    window: window, map: actionExecutor.currentElementMap, loop: loop
                 )
                 hud.showStatus("⚠️ 需确认: \(reason) (↵ 放行 / Esc 取消)", durationSeconds: nil)
                 return .awaitingConfirmation(reason: reason)
-            case let .stoppedDueToNoVisualChange(executedCount, _, _):
-                hud.showStatus("已停止：画面未变化", durationSeconds: Self.defaultHUDDurationSeconds)
-                return .llmExecuted(actionCount: executedCount, usedVisionLook: usedVisionLook)
-            case .pausedByUserMouseMovement:
+            }
+            stateMachine.resetToIdle()
+            switch outcome {
+            case .finished where loop.count > 0:
+                hud.showStatus(Self.summaryHUD(for: loop.lastActions), durationSeconds: Self.defaultHUDDurationSeconds)
+                return .llmExecuted(actionCount: loop.count, usedVisionLook: loop.usedVision)
+            case .stopped(let reason, let message):
+                TurnLatency.current?.set("failure", reason)
+                hud.showStatus(message, durationSeconds: Self.failureHUDDurationSeconds)
+                return .failed(reason)
+            case .paused:
                 hud.showStatus("⏸ 检测到鼠标移动，已暂停", durationSeconds: Self.defaultHUDDurationSeconds)
                 return .cancelled
+            case .repeatedLook:
+                hud.showStatus("已补看一次，仍无法确定操作，已停止", durationSeconds: Self.failureHUDDurationSeconds)
+                return .noActions
+            default:
+                hud.showStatus("无可执行动作", durationSeconds: Self.defaultHUDDurationSeconds)
+                return .noActions
             }
         } catch let ActionExecutionError.safeModeActive(reason) {
             guard current else { return .cancelled }
-            let descriptor = Self.describeExecutionFailure(
-                ActionExecutionError.safeModeActive(reason),
-                via: .llm
-            )
             enterSafeMode(reason: reason)
-            Self.logExecutionFailure(
-                descriptor,
-                error: ActionExecutionError.safeModeActive(reason),
-                via: .llm,
-                elapsedMs: Self.elapsedMilliseconds(since: stageStart)
-            )
-            hud.showStatus(descriptor.hudMessage, durationSeconds: 3.5)
-            return .failed(AeroErrorCode.safeModeActive.rawValue)
+            hud.showStatus("⚠️ 安全模式 [\(reason.rawValue)] 已禁用点击", durationSeconds: 3.5)
+            return .failed(reason.rawValue)
         } catch is CancellationError {
             guard current else { return .cancelled }
             stateMachine.emergencyStop()
             return .cancelled
         } catch {
             guard current else { return .cancelled }
-            let descriptor = Self.describeExecutionFailure(error, via: .llm, isVisionTurn: usedVisionLook)
+            let descriptor = Self.describeExecutionFailure(error, via: .llm, isVisionTurn: loop.usedVision)
             let elapsedMs = Self.elapsedMilliseconds(since: stageStart)
             if descriptor.isCancellation {
                 stateMachine.emergencyStop()
@@ -1441,7 +1371,7 @@ public final class SilentCommandPipeline {
                 return .cancelled
             }
             stateMachine.resetToIdle()
-            TurnLatency.current?.set("failure", failureStage)
+            TurnLatency.current?.set("failure", loop.failureStage)
             Self.logExecutionFailure(descriptor, error: error, via: .llm, elapsedMs: elapsedMs)
             hud.showStatus(descriptor.hudMessage, durationSeconds: Self.failureHUDDurationSeconds)
             return .failed(String(describing: error))
@@ -1633,15 +1563,6 @@ public final class SilentCommandPipeline {
                 "Pipeline execution failed: via=\(route.rawValue, privacy: .public)\(adapterSuffix, privacy: .public) category=\(descriptor.category, privacy: .public) elapsedMs=\(elapsedMs, privacy: .public) hud=\(descriptor.hudMessage, privacy: .public) detail=\(safeDetail, privacy: .public)"
             )
         }
-    }
-
-    private static func extractVisionLookROI(from actions: [AssistantAction]) -> NormalizedRect?? {
-        for action in actions {
-            if case let .look(roi) = action {
-                return .some(roi)
-            }
-        }
-        return nil
     }
 
     private static func summaryHUD(for actions: [AssistantAction]) -> String {
