@@ -78,9 +78,11 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
                 throw CancellationError()
             } catch let sttError as STTError where attempt < Self.maxRetries && Self.isRetryable(sttError) {
                 attempt += 1
+                TurnLatency.current?.set("retryCount", String(attempt))
+                TurnLatency.current?.append("retryReason", sttError.retryReason)
                 let delayMs = retryDelayNanoseconds / 1_000_000
                 AeroLogger.audio.warning(
-                    "STT gemini retryable error (attempt=\(attempt, privacy: .public)/\(Self.maxRetries, privacy: .public), backoffMs=\(delayMs, privacy: .public)): \(String(describing: sttError), privacy: .public)"
+                    "STT gemini retryable error (attempt=\(attempt, privacy: .public)/\(Self.maxRetries, privacy: .public), backoffMs=\(delayMs, privacy: .public)): \(sttError.retryReason, privacy: .public)"
                 )
                 if retryDelayNanoseconds > 0 {
                     try await Task.sleep(nanoseconds: retryDelayNanoseconds)
@@ -93,7 +95,7 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
         let data: Data
         let response: HTTPURLResponse
         do {
-            (data, response) = try await transport.send(request)
+            (data, response) = try await transport.sendBatch(request)
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError {

@@ -148,11 +148,11 @@ struct AppConfigTests {
         #expect(missing.isPresent == false)
     }
 
-    @Test("Default OpenAI-compatible apiKeyEnv is DEEPSEEK_API_KEY and legacy config.json with dead routing keys decodes cleanly")
+    @Test("Default OpenAI-compatible apiKeyEnv is DEEPSEEK_API_KEY and legacy config.json with explicit text routing decodes cleanly")
     func defaultDeepSeekEnvAndLegacyRoutingDecode() throws {
         #expect(AppConfig.default.providers.openAICompatible.apiKeyEnv == "DEEPSEEK_API_KEY")
 
-        // Legacy config.json containing deprecated textAXProvider/complexTaskProvider and custom apiKeyEnv
+        // Legacy config.json containing textAXProvider and legacy complexTaskProvider and custom apiKeyEnv
         let legacyJSON = """
         {
           "interactionMode": "execute",
@@ -198,6 +198,7 @@ struct AppConfigTests {
         let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(legacyJSON.utf8))
         #expect(decoded.providers.openAICompatible.apiKeyEnv == "CUSTOM_OPENAI_KEY")
         #expect(decoded.routing.visionProvider == .gemini)
+        #expect(decoded.effectiveTextProvider == .openAICompatible)
     }
 
     @Test("resolveSecretWithSource follows Keychain -> config.json -> env priority with trim and accurate SecretSource")

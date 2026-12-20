@@ -213,7 +213,7 @@ public struct OpenAICompatibleProvider: PureActionLLMProvider {
         optionalVisionJPEG: Data?
     ) async throws -> [AssistantAction] {
         let start = ContinuousClock.now
-        TurnLatency.current?.set("plannerModel", config.model)
+        TurnLatency.current?.append("plannerModel", "openAICompatible/" + config.model)
         defer { TurnLatency.current?.record("llmMs", since: start) }
         let base = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: "\(base)/chat/completions") else {
@@ -299,7 +299,7 @@ public struct GeminiProvider: PureActionLLMProvider {
 
     public static func buildGenerationConfig(forModel rawModel: String) -> [String: Any] {
         let model = rawModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let mode = thinkingModes[model]
+        let mode = thinkingModes[model] ?? (model.hasPrefix("gemini-") ? .low : nil)
 
         var generationConfig: [String: Any] = [
             "maxOutputTokens": 2048,
@@ -325,7 +325,7 @@ public struct GeminiProvider: PureActionLLMProvider {
         optionalVisionJPEG: Data?
     ) async throws -> [AssistantAction] {
         let start = ContinuousClock.now
-        TurnLatency.current?.set("plannerModel", config.model)
+        TurnLatency.current?.append("plannerModel", "gemini/" + config.model)
         defer { TurnLatency.current?.record("llmMs", since: start) }
         let base = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let model = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -365,7 +365,7 @@ public struct GeminiProvider: PureActionLLMProvider {
             options: [.sortedKeys, .withoutEscapingSlashes]
         )
 
-        let (data, response) = try await transport.send(request)
+        let (data, response) = try await transport.sendGeminiPlan(request)
         guard (200..<300).contains(response.statusCode) else {
             let rawMsg = String(data: data.prefix(240), encoding: .utf8) ?? ""
             let safeMsg = DiagnosticReportRedactor.redact(rawMsg)
@@ -424,7 +424,7 @@ public struct CLIBridgeProvider: PureActionLLMProvider {
         optionalVisionJPEG: Data?
     ) async throws -> [AssistantAction] {
         let start = ContinuousClock.now
-        TurnLatency.current?.set("plannerModel", "cliBridge")
+        TurnLatency.current?.append("plannerModel", "cliBridge/default")
         defer { TurnLatency.current?.record("llmMs", since: start) }
         let prompt = """
         \(PureActionSystemPrompt.staticPrompt)
@@ -526,7 +526,7 @@ public struct ConfiguredAIProviderRouter: PureActionLLMProvider {
     private let transport: any HTTPDataTransport
 
     public var isSlowBrain: Bool {
-        config.activeProvider == .cliBridge
+        config.effectiveTextProvider == .cliBridge
     }
 
     public init(
@@ -546,10 +546,10 @@ public struct ConfiguredAIProviderRouter: PureActionLLMProvider {
         perception: CompiledPerception,
         optionalVisionJPEG: Data?
     ) async throws -> [AssistantAction] {
-        let isVisionTurn = (optionalVisionJPEG != nil)
+        let isVisionTurn = optionalVisionJPEG?.isEmpty == false
         let selectedKind: AIProviderKind = isVisionTurn
-            ? config.routing.visionProvider
-            : config.activeProvider
+            ? config.effectiveVisionProvider
+            : config.effectiveTextProvider
         let provider = try makeProvider(for: selectedKind, isVisionTurn: isVisionTurn)
         return try await provider.planActions(
             userCommand: userCommand,

@@ -406,6 +406,75 @@ struct LocalWhisperProviderTests {
         #expect(!paths.contains("/should-not-follow"))
     }
 
+    @Test func liveUpgradeRejectionRecordsHTTPStatus() async throws {
+        let server = try LoopbackHTTPTestServer { _ in
+            .init(statusCode: 403, statusText: "Forbidden", body: Data("fixture-body".utf8))
+        }
+        defer { server.stop() }
+        let endpoint = try #require(URL(string: "ws://127.0.0.1:\(server.port)/live"))
+        let trace = TurnLatency()
+        let socket = try await TurnLatency.$current.withValue(trace) {
+            try await GeminiLiveSTTProvider(endpointURL: endpoint, apiKey: "mock").startSession()
+        }
+        await #expect(throws: STTError.self) { _ = try await socket.finish() }
+        #expect(trace.summary.contains("liveFailureStage=handshake"))
+        #expect(trace.summary.contains("upgradeStatus=403"))
+        #expect(!trace.summary.contains("fixture-body"))
+    }
+
+    @Test func batchMetricsUseNativeTaskWithoutPlannerPollution() async throws {
+        let server = try LoopbackHTTPTestServer { req in
+            if req.path.contains("gemini-test") {
+                return .init(body: Data(#"{"candidates":[{"content":{"parts":[{"text":"[]"}]}}]}"#.utf8), delayMilliseconds: 25)
+            }
+            return .init(body: Data(#"{"candidates":[{"content":{"parts":[{"text":"打开日历"}]}}]}"#.utf8), delayMilliseconds: 25)
+        }
+        defer { server.stop() }
+        let endpoint = try #require(URL(string: server.baseURLString))
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let transport = URLSessionHTTPTransport(session: session)
+        let provider = GeminiTranscribeSTTProvider(endpointURL: endpoint, model: "test",
+            apiKey: "mock", retryDelayNanoseconds: 0, transport: transport)
+        let trace = TurnLatency()
+        try await TurnLatency.$current.withValue(trace) {
+            _ = try await provider.transcribe(wavData: sampleWAV)
+            let before = trace.summary
+            _ = try await transport.send(URLRequest(url: endpoint))
+            #expect(trace.summary == before)
+            let planner = GeminiProvider(config: .init(baseURL: server.baseURLString, model: "gemini-test",
+                apiKeyEnv: "GEMINI_API_KEY"), apiKey: "mock", transport: transport)
+            let perception = CompiledPerception(appName: "App", bundleIdentifier: "test", windowTitle: "",
+                windowAXFrame: .zero, elementMap: .empty, manifest: "", estimatedTokens: 0, axNodeCount: 0,
+                ocrLineCount: 0, fusedElementCount: 0, ocrElapsedMilliseconds: 0, axTimedOutOrUnavailable: false)
+            _ = try await planner.planActions(userCommand: "测试", perception: perception, optionalVisionJPEG: nil)
+        }
+        let bytes = try #require(server.requests.last?.body.count)
+        #expect(bytes > 0)
+        #expect(trace.summary.contains("llmRequestBytes=\(bytes) "))
+        #expect(trace.summary.contains("plannerModel=gemini/gemini-test"))
+        let fields = trace.summary.split(separator: " ")
+        #expect(fields.contains("httpStatus=200"))
+        #expect(fields.contains("retryCount=0"))
+        #expect(fields.contains("tlsMs=na"))
+        #expect(fields.contains { $0.hasPrefix("dnsMs=") })
+        var timing = [String: Double]()
+        for key in ["tcpMs=", "ttfbMs=", "requestSendMs=", "serverWaitMs=", "responseReadMs=",
+                    "llmTTFBMs=", "llmResponseReadMs=", "llmRequestSendMs=", "llmServerWaitMs="] {
+            let field = try #require(fields.first { $0.hasPrefix(key) })
+            let value: Double = try #require(Double(field.dropFirst(key.count)))
+            timing[key] = value
+        }
+        for (send, wait, first) in [("requestSendMs=", "serverWaitMs=", "ttfbMs="),
+                                    ("llmRequestSendMs=", "llmServerWaitMs=", "llmTTFBMs=")] {
+            let upload = try #require(timing[send])
+            let waiting = try #require(timing[wait])
+            let ttfb = try #require(timing[first])
+            #expect(waiting >= 20)
+            #expect(abs(upload + waiting - ttfb) < 0.01)
+        }
+    }
+
     @Test(arguments: ["disabled", "unhealthy", "healthy"])
     func cloud404RequiresHealthyLocalWhisper(mode: String) async throws {
         let server = try LoopbackHTTPTestServer { req in

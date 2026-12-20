@@ -58,19 +58,21 @@ public struct ProvidersConfig: Codable, Sendable, Equatable {
 }
 
 public struct RoutingConfig: Codable, Sendable, Equatable {
+    public var textAXProvider: AIProviderKind?
     public var visionProvider: AIProviderKind
 
     private enum CodingKeys: String, CodingKey {
-        case visionProvider
+        case textAXProvider, visionProvider
     }
 
-    public init(visionProvider: AIProviderKind = .gemini) {
+    public init(textAXProvider: AIProviderKind? = nil, visionProvider: AIProviderKind = .gemini) {
+        self.textAXProvider = textAXProvider
         self.visionProvider = visionProvider
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        // Legacy unused keys (`textAXProvider`, `complexTaskProvider`) are intentionally ignored.
+        textAXProvider = try container.decodeIfPresent(AIProviderKind.self, forKey: .textAXProvider)
         self.visionProvider = try container.decodeIfPresent(AIProviderKind.self, forKey: .visionProvider) ?? .gemini
     }
 }
@@ -182,6 +184,13 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
 
 public struct AppConfig: Codable, Sendable, Equatable {
     public var interactionMode: ExecutionSafetyMode
+    // Gemini is the single-provider mode. Keep legacy overrides intact on disk.
+    public var effectiveTextProvider: AIProviderKind {
+        activeProvider == .gemini ? .gemini : (routing.textAXProvider ?? activeProvider)
+    }
+    public var effectiveVisionProvider: AIProviderKind {
+        activeProvider == .gemini ? .gemini : routing.visionProvider
+    }
     public var activeProvider: AIProviderKind
     public var providers: ProvidersConfig
     public var routing: RoutingConfig
@@ -336,6 +345,10 @@ public enum AppConfigStore: Sendable {
         secretStore: any SecretStore = defaultSecretStore
     ) throws {
         try secretStore.delete(account: account)
+    }
+
+    static func missingGeminiKey(stage: String) -> String {
+        "Gemini \(stage) 缺少 API Key（已查钥匙串、配置、环境变量）"
     }
 
     /// Resolves a secret along with its source using priority: `Keychain → config.json → env`.

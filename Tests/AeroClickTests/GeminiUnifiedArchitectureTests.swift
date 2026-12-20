@@ -217,7 +217,14 @@ struct GeminiUnifiedArchitectureTests {
             retryDelayNanoseconds: 0,
             transport: retry429Transport
         )
-        let recovered = try await retry429Provider.transcribe(wavData: sampleWAV)
+        let trace = TurnLatency()
+        let recovered = try await TurnLatency.$current.withValue(trace) {
+            try await retry429Provider.transcribe(wavData: sampleWAV)
+        }
+        #expect(trace.summary.contains("httpStatus=429>200"))
+        #expect(trace.summary.contains("retryCount=1"))
+        #expect(trace.summary.contains("retryReason=http_429"))
+        #expect(!trace.summary.contains("rate limited"))
         #expect(recovered.text == "打开微信")
         #expect((await retry429Transport.capturedRequests).count == 2)
 
@@ -293,10 +300,58 @@ struct GeminiUnifiedArchitectureTests {
         #expect((await cancelledTransport.capturedRequests).count == 1)
     }
 
-    @Test("Single GEMINI_API_KEY in InMemorySecretStore powers STT, text planning, and vision planning")
-    func singleGeminiKeyDrivesFullStackViaSecretStore() async throws {
+    @Test func textAXThenVisionUsesConfiguredModels() async throws {
+        var config = AppConfig.default
+        config.activeProvider = .cliBridge
+        config.routing = try JSONDecoder().decode(RoutingConfig.self, from:
+            Data(#"{"textAXProvider":"openAICompatible","visionProvider":"gemini"}"#.utf8))
+        let transport = ScriptedHTTPTransport(steps: [
+            .response(statusCode: 200, body: #"{"choices":[{"message":{"reasoning_content":"ignore","content":"[{\"action\":\"look\"}]"}}]}"#),
+            .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"[{\"action\":\"clickElement\",\"id\":1}]"}]}}]}"#),
+            .response(statusCode: 200, body: #"{"choices":[{"message":{"content":"not an action"}}]}"#)
+        ])
+        let router = ConfiguredAIProviderRouter(config: config,
+            environment: ["DEEPSEEK_API_KEY": "mock", "GEMINI_API_KEY": "mock"],
+            secretStore: InMemorySecretStore(), transport: transport)
+        try #require(!router.isSlowBrain)
+        let trace = TurnLatency()
+        try await TurnLatency.$current.withValue(trace) {
+            let first = try await router.planActions(userCommand: "查找", perception: samplePerception, optionalVisionJPEG: nil)
+            #expect(first == [.look(roi: nil)])
+            let next = try await router.planActions(userCommand: "查找", perception: samplePerception, optionalVisionJPEG: Data([1]))
+            #expect(next == [.clickElement(id: 1)])
+        }
+        let paths = await transport.capturedRequests.map { $0.url?.path }
+        #expect(paths == ["/v1/chat/completions", "/v1beta/models/gemini-4-hydrogen:generateContent"])
+        #expect(trace.summary.contains("plannerModel=openAICompatible/deepseek-chat>gemini/gemini-4-hydrogen"))
+        await #expect(throws: AIProviderError.self) {
+            _ = try await router.planActions(userCommand: "查找", perception: samplePerception, optionalVisionJPEG: nil)
+        }
+    }
+
+    @Test func explicitNonGeminiModeDoesNotSilentlyUseGemini() async throws {
+        var config = AppConfig.default
+        config.activeProvider = .openAICompatible
+        config.routing = try JSONDecoder().decode(RoutingConfig.self, from:
+            Data(#"{"textAXProvider":"openAICompatible"}"#.utf8))
+        let transport = ScriptedHTTPTransport(steps: [])
+        let router = ConfiguredAIProviderRouter(config: config, environment: ["GEMINI_API_KEY": "mock"],
+            secretStore: InMemorySecretStore(), transport: transport)
+        await #expect(throws: AIProviderError.missingAPIKey("DEEPSEEK_API_KEY")) {
+            _ = try await router.planActions(userCommand: "查找", perception: samplePerception, optionalVisionJPEG: nil)
+        }
+        #expect(await transport.capturedRequests.isEmpty)
+    }
+
+    @Test("Single GEMINI_API_KEY in InMemorySecretStore powers STT, text planning, and vision planning", arguments: [false, true])
+    func singleGeminiKeyDrivesFullStackViaSecretStore(staleRoutes: Bool) async throws {
         let store = InMemorySecretStore(["GEMINI_API_KEY": "kc-unified-gemini-key"])
-        let config = AppConfig.default
+        var config = AppConfig.default
+        if staleRoutes {
+            config.routing = try JSONDecoder().decode(RoutingConfig.self, from:
+                Data(#"{"textAXProvider":"openAICompatible","visionProvider":"openAICompatible"}"#.utf8))
+        }
+        #expect(config.effectiveTextProvider == .gemini)
 
         // 1. STT via HybridSTTProvider
         let sttTransport = ScriptedHTTPTransport(steps: [
@@ -381,6 +436,13 @@ struct GeminiUnifiedArchitectureTests {
         #expect(result.provider == .cloudOpenAICompatible)
         let req = try #require((await transport.capturedRequests).first)
         #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer legacy-groq-key")
+    }
+
+    @Test func futureGeminiThinkingFallback() {
+        let future = GeminiProvider.buildGenerationConfig(forModel: " GEMINI-5-flash-preview ")
+        #expect((future["thinkingConfig"] as? [String: String])?["thinkingLevel"] == "LOW")
+        #expect(future["temperature"] as? Int == 0)
+        #expect(GeminiProvider.buildGenerationConfig(forModel: "other-gemini-5")["thinkingConfig"] == nil)
     }
 
     @Test func heliumLowThinking() {

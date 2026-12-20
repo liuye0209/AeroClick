@@ -201,6 +201,42 @@ struct LatencyOptimizationTests {
         )
     }
 
+    @Test(arguments: ["success", "noActions", "planningFailed", "sttFailed", "cancelled", "confirmed", "declined"])
+    @MainActor
+    func terminalTimingCoversEveryExit(exit: String) async throws {
+        struct Planner: PureActionLLMProvider {
+            let exit: String
+            func planActions(userCommand: String, perception: CompiledPerception,
+                             optionalVisionJPEG: Data?) async throws -> [AssistantAction] {
+                if exit == "planningFailed" { throw AIProviderError.emptyResponse }
+                if exit == "confirmed" || exit == "declined" { return [.clickElement(id: 1)] }
+                return []
+            }
+        }
+        let command = exit == "success" ? "打开 Safari" : exit == "sttFailed" ? "" : "查看当前内容"
+        let pipeline = SilentCommandPipeline(
+            recorder: StreamingMockRecorder(), sttProvider: DelayedBatchSTT(transcript: command),
+            aiProvider: Planner(exit: exit), actionExecutor: ActionExecutor(overlay: LatencyMockOverlay(),
+                inputDriver: LatencyMockInputDriver(), appLauncher: LatencyMockLauncher()),
+            hud: LatencyMockHUD(), displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception() }, visionLookProvider: { _, _ in nil },
+            micPermissionCheck: { true })
+        pipeline.beginListening()
+        if exit == "cancelled" {
+            _ = pipeline.handleEscapeKey()
+        } else {
+            await pipeline.endListeningAndExecute()?.value
+            if exit == "confirmed" { await pipeline.handleReturnKey()?.value }
+            if exit == "declined" { _ = pipeline.handleEscapeKey() }
+        }
+        let expected = exit == "confirmed" ? "success" : exit == "declined" ? "cancelled" : exit
+        let summary = pipeline.latency.summary
+        #expect(summary.contains("turnOutcome=" + expected))
+        let total = try #require(summary.split(separator: " ").first { $0.hasPrefix("totalMs=") })
+        #expect(Double(total.dropFirst(8)) != nil)
+        #expect(!summary.contains("查看当前内容"))
+    }
+
     @Test("Live streaming STT streams PCM chunks during recording and bypasses batch STT on success")
     @MainActor
     func liveSTTSucceedsWithoutBatchFallback() async {
@@ -305,7 +341,7 @@ struct LatencyOptimizationTests {
 
     @Test(arguments: ["bad", "{}", #"{"setupComplete":false}"#, #"{"serverContent":{"turnComplete":"yes"}}"#])
     func malformedLiveIsTerminal(frame: String) {
-        #expect(GeminiLiveServerEvent.parse(message: .string(frame)) == [.interrupted])
+        #expect(GeminiLiveServerEvent.parse(message: .string(frame)) == [.malformedResponse])
     }
 
     @MainActor
@@ -389,6 +425,7 @@ struct LatencyOptimizationTests {
         #expect(await batch.callCount == 0)
         #expect(launcher.openedApps.isEmpty)
         #expect(hud.entries.last == "⏹ 已中止")
+        #expect(pipeline.latency.summary.contains("turnOutcome=cancelled"))
         #expect(pipeline.currentTriggerActivity == .idle)
     }
 
@@ -417,7 +454,9 @@ struct LatencyOptimizationTests {
         pipeline.beginListening()
         let first = try #require(pipeline.endListeningAndExecute())
         try await batch.waitForTurns(1)
+        let oldTrace = pipeline.latency
         pipeline.beginListening()
+        #expect(oldTrace.summary.contains("turnOutcome=cancelled"))
         let second = try #require(pipeline.endListeningAndExecute())
         try await batch.waitForTurns(2)
         await batch.resumeOldest()
@@ -425,6 +464,7 @@ struct LatencyOptimizationTests {
         #expect(pipeline.currentTriggerActivity == .busy)
         #expect(hud.entries.last == "⏳ 识别中")
         #expect(pipeline.handleEscapeKey())
+        #expect(pipeline.latency.summary.contains("turnOutcome=cancelled"))
         await batch.resumeOldest()
         await second.value
         #expect(await batch.cancelled == [true, true])

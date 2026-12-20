@@ -150,6 +150,8 @@ public final class SilentCommandPipeline {
     private let sttProvider: any STTProvider
     private var liveFailures = 0
     private(set) var latency = TurnLatency()
+    // A cancelled provider can ignore cancellation until long after the next press.
+    private weak var executingTrace: TurnLatency?
 
     private func noteLiveFailure(_ error: Error, turn: UUID) {
         guard turn == activeTurnID, !Task.isCancelled else { return }
@@ -161,10 +163,14 @@ public final class SilentCommandPipeline {
         case STTError.emptyTranscript: reason = "missingFinalTranscript"
         case let STTError.httpError(code, _): reason = "http_\(code)"
         case let STTError.networkError(code, _): reason = "network_\(code)"
-        default: reason = "invalidOrInterrupted"
+        case STTError.liveRecognitionFailed: reason = "socketFailure"
+        case STTError.missingAPIKey: reason = "missingKey"
+        case STTError.invalidEndpoint: reason = "invalidEndpoint"
+        default: reason = "transportFailure"
         }
         if reason != "cancelled" { liveFailures += 1 }
-        latency.set("liveFallbackReason", reason)
+        latency.setIfAbsent("liveFailureStage", "handshake")
+        latency.setIfAbsent("liveFallbackReason", reason)
     }
 
     private let liveSTTProvider: (any LiveSTTProvider)?
@@ -315,13 +321,16 @@ public final class SilentCommandPipeline {
 
     public func enterSafeMode(reason: AeroErrorCode) {
         stateMachine.enterSafeMode(reason: reason)
-        stopAutomation()
+        stopAutomation(outcome: "safeMode")
         AeroLogger.perception.error("Entered Safe Mode: \(reason.rawValue, privacy: .public)")
         onSafeModeChanged?(reason)
     }
 
-    private func cancelExecutionTasks() {
+    private func cancelExecutionTasks(outcome: String = "cancelled") {
         activeTurnID = UUID()
+        executingTrace?.finish(outcome)
+        executingTrace = nil
+        pendingConfirmation?.trace?.finish(outcome)
         pendingConfirmation = nil
         activeExecutionTask?.cancel()
         activeExecutionTask = nil
@@ -330,9 +339,9 @@ public final class SilentCommandPipeline {
         isExecutingForegroundTurn = false
     }
 
-    private func stopAutomation() {
+    private func stopAutomation(outcome: String = "cancelled") {
         let wasRunning = activeExecutionTask != nil || slowBrainTask != nil || pendingConfirmation != nil
-        cancelExecutionTasks()
+        cancelExecutionTasks(outcome: outcome)
         stateMachine.resetToIdle()
         if wasRunning { hud.clear() }
         notifyActivityChanged()
@@ -388,7 +397,10 @@ public final class SilentCommandPipeline {
         cancelExecutionTasks()
         stateMachine.resetToIdle()
 
+        latency = TurnLatency()
         guard micPermissionCheck() else {
+            latency.publish()
+            latency.finish("micDenied")
             notifyActivityChanged()
             hud.showStatus("缺少麦克风权限", durationSeconds: Self.defaultHUDDurationSeconds)
             onMissingMicPermission()
@@ -401,7 +413,6 @@ public final class SilentCommandPipeline {
         onBeginListeningPrewarm?()
 
         let livePump: LiveAudioPump?
-        latency = TurnLatency()
         if let liveProvider = liveSTTProvider, liveFailures < 2 {
             let pump = TurnLatency.$current.withValue(latency) {
                 LiveAudioPump(provider: liveProvider, maxPCMBytes: recorder.maxPCMBytes)
@@ -434,6 +445,8 @@ public final class SilentCommandPipeline {
             isRecording = false
             stateMachine.resetToIdle()
             notifyActivityChanged()
+            latency.publish()
+            latency.finish("audioStartFailed")
             AeroLogger.audio.error("Failed to start audio recording: \(String(describing: error), privacy: .public)")
             let noInput = (error as? AudioRecorderError)?.errorCode == .audioRouteLost
             hud.showStatus(noInput ? "[AUDIO_ROUTE_LOST] 麦克风不可用" : "录音启动失败",
@@ -443,8 +456,17 @@ public final class SilentCommandPipeline {
 
     func handleAudioRouteLost() {
         guard isRecording else { return }
+        latency.set("failure", "audioRouteLost")
         cancelListeningWithoutExecution()
         hud.showStatus("[AUDIO_ROUTE_LOST] 输入设备已变更，请重新按键", durationSeconds: Self.failureHUDDurationSeconds)
+    }
+
+    private func discardRecording() {
+        let start = ContinuousClock.now
+        latency.publish(start: start)
+        _ = recorder.stopRecording()
+        latency.record("audioStopMs", since: start)
+        latency.finish("cancelled")
     }
 
     /// Cancels an active voice capture silently when Right Option turns into a combo shortcut (`dirty`).
@@ -454,7 +476,7 @@ public final class SilentCommandPipeline {
         recorder.setPCMChunkHandler(nil)
         activeLiveAudioPump?.cancel()
         activeLiveAudioPump = nil
-        _ = recorder.stopRecording()
+        discardRecording()
         stateMachine.resetToIdle()
         hud.clear()
         notifyActivityChanged()
@@ -471,7 +493,7 @@ public final class SilentCommandPipeline {
         let livePump = activeLiveAudioPump
         activeLiveAudioPump = nil
         let latency = self.latency
-        latency.publish()
+        latency.publish(start: turnStart)
         let wavData = recorder.stopRecording()
         latency.record("audioStopMs", since: turnStart)
         recorder.setPCMChunkHandler(nil)
@@ -482,6 +504,7 @@ public final class SilentCommandPipeline {
             stateMachine.resetToIdle()
             notifyActivityChanged()
             hud.showStatus("录音过长，已取消，请缩短指令", durationSeconds: Self.failureHUDDurationSeconds)
+            latency.finish("audioLimit")
             return nil
         }
 
@@ -495,6 +518,7 @@ public final class SilentCommandPipeline {
             hud.clear()
             hud.showStatus("识别失败：未录到音频", durationSeconds: 2.0)
             notifyActivityChanged()
+            latency.finish("emptyAudio")
             return nil
         }
 
@@ -513,6 +537,7 @@ public final class SilentCommandPipeline {
                 ? "录到静音(全零)"
                 : "音量过低(\(String(format: "%.0f", audioAnalysis.peakDBFS))dB)"
             hud.showStatus("[\(audioError.rawValue)] \(detail)", durationSeconds: 2.5)
+            latency.finish("invalidAudio")
             return nil
         }
 
@@ -526,14 +551,18 @@ public final class SilentCommandPipeline {
         notifyActivityChanged()
 
         let outerTask = Task { @MainActor [weak self] in
-            defer { latency.log() }
+            defer { if Task.isCancelled { latency.finish("cancelled") } }
             guard !Task.isCancelled, self?.activeTurnID == turnID else {
                 livePump?.cancel()
+                latency.finish("cancelled")
                 return
             }
             let innerTask = await TurnLatency.$current.withValue(latency) {
                 await runner.startNewTurn { [weak self] in
-                    guard !Task.isCancelled, await self?.activeTurnID == turnID else { return }
+                    guard !Task.isCancelled, await self?.activeTurnID == turnID else {
+                        latency.finish("cancelled")
+                        return
+                    }
                     do {
                         let sttStart = ContinuousClock.now
                         let result: STTResult
@@ -567,16 +596,18 @@ public final class SilentCommandPipeline {
                         guard STTTranscriptCleaner.cleanAndValidate(result.text) != nil else {
                             throw STTError.emptyTranscript
                         }
-                        _ = await self?.executeTranscriptInternal(
+                        let outcome = await self?.executeTranscriptInternal(
                             result.text,
                             sttMs: sttMs,
                             sttMode: sttModeLabel,
                             turnStart: turnStart,
                             turnID: turnID
                         )
+                        latency.finish(outcome ?? .cancelled)
                     } catch {
                         livePump?.cancel()
                         guard !Task.isCancelled else { return }
+                        latency.finish(error is CancellationError ? "cancelled" : "sttFailed")
                         let hudMessage = STTError.hudMessage(for: error)
                         AeroLogger.audio.error(
                             "STT pipeline failed: hud=\(hudMessage, privacy: .public) detail=\(String(describing: error), privacy: .public)"
@@ -601,6 +632,7 @@ public final class SilentCommandPipeline {
             self?.activeExecutionTask = nil
             self?.notifyActivityChanged()
         }
+        executingTrace = latency
         activeExecutionTask = outerTask
         notifyActivityChanged()
         return outerTask
@@ -630,12 +662,14 @@ public final class SilentCommandPipeline {
             return .noActions
         }
         return await TurnLatency.$current.withValue(pending.trace) {
-            defer { pending.trace?.log() }
-            return await confirm(pending)
+            let result = await confirm(pending)
+            pending.trace?.finish(result)
+            return result
         }
     }
 
     private func confirm(_ pending: PendingConfirmation) async -> SilentCommandResult {
+        executingTrace = pending.trace
         let progress = pending.recipe?.progress ?? ExecutionProgress()
         let turnID = activeTurnID
         var current: Bool { !Task.isCancelled && activeTurnID == turnID }
@@ -765,7 +799,7 @@ public final class SilentCommandPipeline {
         if isRecording {
             isRecording = false
             recorder.setPCMChunkHandler(nil)
-            _ = recorder.stopRecording()
+            discardRecording()
         }
         activeLiveAudioPump?.cancel()
         activeLiveAudioPump = nil
@@ -786,13 +820,15 @@ public final class SilentCommandPipeline {
     /// Executes a recognized text command silently: 0-Token LocalFastPath first, then SoM + Pure-Action LLM.
     @discardableResult
     public func executeTranscript(_ rawTranscript: String) async -> SilentCommandResult {
-        await executeTranscriptInternal(
-            rawTranscript,
-            sttMs: 0,
-            sttMode: "text",
-            turnStart: ContinuousClock.now,
-            turnID: activeTurnID
-        )
+        let trace = TurnLatency()
+        trace.publish()
+        return await TurnLatency.$current.withValue(trace) {
+            let result = await executeTranscriptInternal(
+                rawTranscript, sttMs: 0, sttMode: "text", turnStart: .now, turnID: activeTurnID
+            )
+            trace.finish(result)
+            return result
+        }
     }
 
     private func executeTranscriptInternal(
@@ -887,6 +923,7 @@ public final class SilentCommandPipeline {
                 AeroLogger.trigger.info(
                     "Pipeline timing: via=fast-path sttMs=\(sttMs, privacy: .public) perceiveMs=0 planningWithLookMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
                 )
+                pendingConfirmation?.trace?.finish("cancelled")
                 pendingConfirmation = nil
                 slowBrainTask?.cancel()
                 slowBrainTask = nil
@@ -1151,11 +1188,13 @@ public final class SilentCommandPipeline {
             let perceptionFn = perceptionProvider
             let executor = actionExecutor
 
+            executingTrace = TurnLatency.current
             slowBrainTask = Task { @MainActor [weak self] in
                 let stageStart = ContinuousClock.now
+                var terminal: String? = "cancelled"
                 defer {
+                    if let terminal { TurnLatency.current?.finish(terminal) }
                     if !Task.isCancelled {
-                        TurnLatency.current?.log()
                         self?.slowBrainTask = nil
                         self?.notifyActivityChanged()
                     }
@@ -1169,13 +1208,16 @@ public final class SilentCommandPipeline {
                         throw ActionExecutionError.safeModeActive(reason)
                     }
 
+                    terminal = "planningFailed"
                     let actions = try await provider.planActions(
                         userCommand: transcript,
                         perception: perception,
                         optionalVisionJPEG: nil
                     )
+                    terminal = "cancelled"
                     try Task.checkCancellation()
                     guard !actions.isEmpty else {
+                        terminal = "noActions"
                         self?.hud.showStatus("无可执行动作", durationSeconds: Self.defaultHUDDurationSeconds)
                         return
                     }
@@ -1210,12 +1252,15 @@ public final class SilentCommandPipeline {
                         return
                     }
                     executor.updateElementMap(fresh.elementMap)
+                    terminal = "actionFailed"
                     let outcome = try await pipeline.executeBatch(actions, on: display)
                     try Task.checkCancellation()
                     switch outcome {
                     case .completed:
+                        terminal = "success"
                         self?.hud.showStatus(Self.summaryHUD(for: actions), durationSeconds: Self.defaultHUDDurationSeconds)
                     case let .awaitingConfirmation(_, pendingActions, reason):
+                        terminal = nil
                         self?.pendingConfirmation = PendingConfirmation(
                             actions: pendingActions,
                             display: display,
@@ -1225,16 +1270,19 @@ public final class SilentCommandPipeline {
                         )
                         self?.hud.showStatus("⚠️ 需确认: \(reason) (↵ 放行 / Esc 取消)", durationSeconds: nil)
                     case .stoppedDueToNoVisualChange:
+                        terminal = "success"
                         self?.hud.showStatus("已停止：画面未变化", durationSeconds: Self.defaultHUDDurationSeconds)
                     case .pausedByUserMouseMovement:
+                        terminal = "cancelled"
                         self?.hud.showStatus("⏸ 检测到鼠标移动，已暂停", durationSeconds: Self.defaultHUDDurationSeconds)
                     }
                 } catch let ActionExecutionError.safeModeActive(reason) {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled else { terminal = "cancelled"; return }
                     let descriptor = Self.describeExecutionFailure(
                         ActionExecutionError.safeModeActive(reason),
                         via: .slowBrain
                     )
+                    terminal = "safeMode"
                     self?.enterSafeMode(reason: reason)
                     Self.logExecutionFailure(
                         descriptor,
@@ -1244,12 +1292,14 @@ public final class SilentCommandPipeline {
                     )
                     self?.hud.showStatus(descriptor.hudMessage, durationSeconds: 3.5)
                 } catch is CancellationError {
+                    terminal = "cancelled"
                     return
                 } catch {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled else { terminal = "cancelled"; return }
                     let descriptor = Self.describeExecutionFailure(error, via: .slowBrain)
                     let elapsedMs = Self.elapsedMilliseconds(since: stageStart)
                     if descriptor.isCancellation {
+                        terminal = "cancelled"
                         return
                     }
                     Self.logExecutionFailure(descriptor, error: error, via: .slowBrain, elapsedMs: elapsedMs)
@@ -1262,6 +1312,7 @@ public final class SilentCommandPipeline {
         // Stage 4: Fast-Brain Local Perception Compiler (SoM) + Pure-Action LLM
         let stageStart = ContinuousClock.now
         var usedVisionLook = false
+        var failureStage = "planningFailed"
         do {
             stateMachine.resetToIdle()
             try? stateMachine.transition(to: .thinking)
@@ -1286,6 +1337,7 @@ public final class SilentCommandPipeline {
 
             if let lookROI = Self.extractVisionLookROI(from: actions) {
                 usedVisionLook = true
+                failureStage = "visionFailed"
                 let jpegData: Data?
                 do {
                     let lookStart = ContinuousClock.now
@@ -1298,6 +1350,7 @@ public final class SilentCommandPipeline {
                     return .failed(AeroErrorCode.screenCaptureBlackFrame.rawValue)
                 }
                 guard current else { return .cancelled }
+                failureStage = "planningFailed"
                 let replanned = try await aiProvider.planActions(
                     userCommand: transcript,
                     perception: perception,
@@ -1326,6 +1379,7 @@ public final class SilentCommandPipeline {
                 return .noActions
             }
 
+            failureStage = "actionFailed"
             actionExecutor.updateElementMap(perception.elementMap)
             let outcome = try await executeBatch(actions, on: display)
             guard current else { return .cancelled }
@@ -1387,6 +1441,7 @@ public final class SilentCommandPipeline {
                 return .cancelled
             }
             stateMachine.resetToIdle()
+            TurnLatency.current?.set("failure", failureStage)
             Self.logExecutionFailure(descriptor, error: error, via: .llm, elapsedMs: elapsedMs)
             hud.showStatus(descriptor.hudMessage, durationSeconds: Self.failureHUDDurationSeconds)
             return .failed(String(describing: error))
@@ -1435,13 +1490,13 @@ public final class SilentCommandPipeline {
             switch aiError {
             case let .missingAPIKey(envVar):
                 let trimmed = envVar.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed == "GEMINI_API_KEY" {
+                    return ExecutionFailureDescriptor(
+                        category: isVisionTurn ? "llm_vision_missing_api_key" : "llm_missing_api_key",
+                        hudMessage: AppConfigStore.missingGeminiKey(stage: isVisionTurn ? "视觉" : "文本/AX")
+                    )
+                }
                 if isVisionTurn {
-                    if trimmed.uppercased().contains("GEMINI") {
-                        return ExecutionFailureDescriptor(
-                            category: "llm_vision_missing_api_key",
-                            hudMessage: "缺少 Gemini API Key（视觉模式）"
-                        )
-                    }
                     let msg = trimmed.isEmpty ? "缺少视觉模型 API Key（视觉模式）" : "缺少 \(trimmed)（视觉模式）"
                     return ExecutionFailureDescriptor(category: "llm_vision_missing_api_key", hudMessage: msg)
                 }
@@ -1451,7 +1506,7 @@ public final class SilentCommandPipeline {
                 if provider == .gemini {
                     return ExecutionFailureDescriptor(
                         category: "llm_vision_missing_api_key",
-                        hudMessage: "缺少 Gemini API Key（视觉模式）"
+                        hudMessage: AppConfigStore.missingGeminiKey(stage: "视觉")
                     )
                 }
                 let trimmed = envVar.trimmingCharacters(in: .whitespacesAndNewlines)

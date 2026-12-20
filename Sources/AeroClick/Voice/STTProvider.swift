@@ -1,9 +1,83 @@
 import Foundation
 import Speech
+import os
 
 /// Shared zero-dependency HTTP transport abstraction used by STT and AI providers for deterministic testing.
 public protocol HTTPDataTransport: Sendable {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
+}
+
+/// Scoped to a single request, even when the planner reuses the same session.
+private final class RequestMetrics: NSObject, URLSessionTaskDelegate {
+    @TaskLocal static var current: RequestMetrics?
+    private let fields = OSAllocatedUnfairLock(initialState: [String: String]())
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let t = metrics.transactionMetrics.last else { return }
+        func ms(_ start: Date?, _ end: Date?) -> String {
+            guard let start, let end, end >= start else { return "na" }
+            return String(format: "%.3f", end.timeIntervalSince(start) * 1000)
+        }
+        // Connection end includes TLS. TTFB includes request upload.
+        let times = [
+            "dnsMs": ms(t.domainLookupStartDate, t.domainLookupEndDate),
+            "tcpMs": ms(t.connectStartDate, t.secureConnectionStartDate ?? t.connectEndDate),
+            "tlsMs": ms(t.secureConnectionStartDate, t.secureConnectionEndDate),
+            "ttfbMs": ms(t.requestStartDate, t.responseStartDate),
+            "requestSendMs": ms(t.requestStartDate, t.requestEndDate),
+            "serverWaitMs": ms(t.requestEndDate, t.responseStartDate),
+            "responseReadMs": ms(t.responseStartDate, t.responseEndDate),
+            "reused": String(t.isReusedConnection)
+        ]
+        fields.withLock { $0 = times }
+    }
+
+    func publishPlan(to trace: TurnLatency) {
+        let times = fields.withLock { $0 }
+        trace.append("llmTTFBMs", times["ttfbMs"] ?? "na")
+        trace.append("llmRequestSendMs", times["requestSendMs"] ?? "na")
+        trace.append("llmServerWaitMs", times["serverWaitMs"] ?? "na")
+        trace.append("llmResponseReadMs", times["responseReadMs"] ?? "na")
+    }
+
+    func publish(to trace: TurnLatency, status: Int?) {
+        let times = fields.withLock { $0 }
+        for key in ["dnsMs", "tcpMs", "tlsMs", "ttfbMs", "reused", "requestSendMs", "serverWaitMs", "responseReadMs"] {
+            trace.append(key, times[key] ?? "na")
+        }
+        trace.append("httpStatus", status.map(String.init) ?? "na")
+    }
+}
+
+extension HTTPDataTransport {
+    func sendGeminiPlan(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard let trace = TurnLatency.current else { return try await send(request) }
+        let metrics = RequestMetrics()
+        trace.append("llmRequestBytes", String(request.httpBody?.count ?? 0))
+        defer { metrics.publishPlan(to: trace) }
+        return try await RequestMetrics.$current.withValue(metrics) { try await send(request) }
+    }
+
+    func sendBatch(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard let trace = TurnLatency.current else { return try await send(request) }
+        let metrics = RequestMetrics()
+        var status: Int?
+        defer { metrics.publish(to: trace, status: status) }
+        let result = try await RequestMetrics.$current.withValue(metrics) { try await send(request) }
+        status = result.1.statusCode
+        return result
+    }
+}
+
+extension STTError {
+    var retryReason: String {
+        switch self {
+        case .networkTimeout: "timeout"
+        case let .networkError(code, _): "network_\(code)"
+        case let .httpError(code, _): "http_\(code)"
+        default: "unknown"
+        }
+    }
 }
 
 public struct URLSessionHTTPTransport: HTTPDataTransport {
@@ -51,7 +125,7 @@ public struct URLSessionHTTPTransport: HTTPDataTransport {
         if effectiveRequest.timeoutInterval == 60 {
             effectiveRequest.timeoutInterval = timeoutInterval
         }
-        let (data, response) = try await session.data(for: effectiveRequest)
+        let (data, response) = try await session.data(for: effectiveRequest, delegate: RequestMetrics.current)
         guard let http = response as? HTTPURLResponse else {
             throw STTError.decodingFailed("Non-HTTP response")
         }
@@ -128,6 +202,8 @@ public enum STTError: Error, Sendable, Equatable {
                 return "识别失败：未录到音频"
             case .emptyTranscript:
                 return "识别失败：未识别到有效语音"
+            case .missingAPIKey(envVar: "GEMINI_API_KEY"):
+                return AppConfigStore.missingGeminiKey(stage: "STT")
             case let .missingAPIKey(envVar):
                 return "缺少 API Key (\(envVar))"
             case .invalidEndpoint:
@@ -289,9 +365,11 @@ public struct CloudWhisperSTTProvider: STTProvider {
                 throw CancellationError()
             } catch let sttError as STTError where attempt < Self.maxRetries && Self.isRetryable(sttError) {
                 attempt += 1
+                TurnLatency.current?.set("retryCount", String(attempt))
+                TurnLatency.current?.append("retryReason", sttError.retryReason)
                 let delayMs = retryDelayNanoseconds / 1_000_000
                 AeroLogger.audio.warning(
-                    "STT cloud retryable error (attempt=\(attempt, privacy: .public)/\(Self.maxRetries, privacy: .public), backoffMs=\(delayMs, privacy: .public)): \(String(describing: sttError), privacy: .public)"
+                    "STT cloud retryable error (attempt=\(attempt, privacy: .public)/\(Self.maxRetries, privacy: .public), backoffMs=\(delayMs, privacy: .public)): \(sttError.retryReason, privacy: .public)"
                 )
                 if retryDelayNanoseconds > 0 {
                     try await Task.sleep(nanoseconds: retryDelayNanoseconds)
@@ -304,7 +382,7 @@ public struct CloudWhisperSTTProvider: STTProvider {
         let data: Data
         let response: HTTPURLResponse
         do {
-            (data, response) = try await transport.send(request)
+            (data, response) = try await transport.sendBatch(request)
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError {
@@ -633,6 +711,7 @@ public struct HybridSTTProvider: STTProvider {
             environment: environment,
             secretStore: secretStore
         )
+        AeroLogger.audio.notice("Gemini Live STT keySource=\(resolvedSecret.source.rawValue, privacy: .public)")
         guard let apiKey = resolvedSecret.value else {
             return nil
         }

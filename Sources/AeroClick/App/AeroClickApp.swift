@@ -61,6 +61,11 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
         let recorder = AudioRecorder(config: .default)
         let sttProvider = HybridSTTProvider(config: config.voice, transport: sharedTransport)
         let liveSTTProvider = sttProvider.makeLiveProvider()
+        let sharedGeminiAccount = config.voice.sttAPIKeyEnv == "GEMINI_API_KEY"
+            && config.providers.gemini.apiKeyEnv == "GEMINI_API_KEY"
+        AeroLogger.trigger.notice(
+            "Planner routing textAX=\(config.effectiveTextProvider.rawValue, privacy: .public) vision=\(config.effectiveVisionProvider.rawValue, privacy: .public) sharedGeminiAccount=\(sharedGeminiAccount, privacy: .public)"
+        )
         let aiProvider = ConfiguredAIProviderRouter(config: config, transport: sharedTransport)
         let prewarmEndpointURL = URL(string: config.providers.gemini.baseURL)
         let excludedWindowID = overlay.windowID

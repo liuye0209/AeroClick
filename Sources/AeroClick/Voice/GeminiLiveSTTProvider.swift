@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // MARK: - Testable Native URLSessionWebSocketTask Abstraction
 
@@ -8,10 +9,19 @@ public enum LiveWebSocketMessage: Sendable, Equatable {
 }
 
 public protocol LiveWebSocketTasking: Sendable {
+    var closeCode: Int? { get }
+    var upgradeStatus: Int? { get }
+    var closeSummary: String? { get }
     func resume()
     func send(_ message: LiveWebSocketMessage) async throws
     func receive() async throws -> LiveWebSocketMessage
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+public extension LiveWebSocketTasking {
+    var closeCode: Int? { nil }
+    var upgradeStatus: Int? { nil }
+    var closeSummary: String? { nil }
 }
 
 public protocol LiveWebSocketConnecting: Sendable {
@@ -23,6 +33,18 @@ public final class URLSessionLiveWebSocketTaskBox: LiveWebSocketTasking, @unchec
 
     public init(task: URLSessionWebSocketTask) {
         self.task = task
+    }
+
+    public var closeCode: Int? {
+        let code = task.closeCode
+        return code == .invalid ? nil : code.rawValue
+    }
+
+    public var upgradeStatus: Int? { (task.response as? HTTPURLResponse)?.statusCode }
+
+    public var closeSummary: String? {
+        guard let data = task.closeReason, !data.isEmpty else { return nil }
+        return GeminiLiveServerEvent.safeSummary(String(decoding: data.prefix(512), as: UTF8.self))
     }
 
     public func resume() {
@@ -72,26 +94,63 @@ public struct URLSessionLiveWebSocketConnector: LiveWebSocketConnecting {
 enum GeminiLiveServerEvent: Sendable, Equatable {
     case setupComplete
     case turnComplete(transcript: String?)
+    case malformedResponse
     case interrupted
     case serverError(code: Int?, message: String)
     case ignored
 
-    static func parse(message: LiveWebSocketMessage) -> [GeminiLiveServerEvent] {
+    // Only emit known protocol tokens. Never forward arbitrary error or close text.
+    static func safeSummary(_ text: String) -> String {
+        let statuses = ["INVALID_ARGUMENT", "UNAUTHENTICATED", "PERMISSION_DENIED", "NOT_FOUND",
+                        "RESOURCE_EXHAUSTED", "UNAVAILABLE", "INTERNAL", "FAILED_PRECONDITION"]
+        let fields = ["inputAudioTranscription", "customVocabulary", "languageCodes", "responseModalities",
+                      "automaticActivityDetection", "realtimeInputConfig", "generationConfig", "model",
+                      "audio", "quota", "unsupported", "invalid", "permission", "timeout"]
+        let status = statuses.first { text.localizedCaseInsensitiveContains($0) }
+        let field = fields.first { text.localizedCaseInsensitiveContains($0) }
+        let summary = [status, field].compactMap { $0 }.joined(separator: "_")
+        return summary.isEmpty ? "unspecified" : summary
+    }
+
+    static func parse(
+        message: LiveWebSocketMessage,
+        onReject: (String) -> Void = { AeroLogger.audio.error("Live STT fingerprint \($0, privacy: .public)") }
+    ) -> [GeminiLiveServerEvent] {
         let rawData: Data
+        let frameType: String
         switch message {
         case let .string(text):
+            frameType = "string"
             rawData = Data(text.utf8)
         case let .data(data):
+            frameType = "data"
             rawData = data
         }
-        guard let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
-            return [.interrupted]
+        let json = try? JSONSerialization.jsonObject(with: rawData)
+        let object = json as? [String: Any]
+        func reject(_ branch: String) -> [GeminiLiveServerEvent] {
+            // Keys can also contain user data. Emit only protocol names and count the rest.
+            func keys(_ dict: [String: Any]?, allowed: [String]) -> String {
+                guard let dict else { return "[]" }
+                var names = allowed.filter { dict[$0] != nil }
+                let unknown = dict.count - names.count
+                if unknown > 0 { names.append("unknown(\(unknown))") }
+                return "[" + names.joined(separator: ",") + "]"
+            }
+            let top = keys(object, allowed: ["error", "goAway", "serverContent", "sessionResumptionUpdate",
+                "setupComplete", "toolCall", "toolCallCancellation", "usageMetadata"])
+            let content = keys(object?["serverContent"] as? [String: Any], allowed: ["generationComplete",
+                "groundingMetadata", "inputTranscription", "interrupted", "modelTurn", "outputTranscription",
+                "turnComplete", "turnCompleteReason", "waitingForInput"])
+            onReject("frameType=\(frameType) byteLength=\(rawData.count) jsonParsed=\(json != nil) "
+                + "topLevelKeys=\(top) serverContentKeys=\(content) rejectBranch=\(branch)")
+            return [.malformedResponse]
         }
-
-        guard !root.isEmpty,
-              root["setupComplete"] == nil || root["setupComplete"] is [String: Any],
-              root["serverContent"] == nil || root["serverContent"] is [String: Any],
-              root["error"] == nil || root["error"] is [String: Any] else { return [.interrupted] }
+        guard let root = object else { return reject(json == nil ? "invalidJSON" : "rootNotObject") }
+        guard !root.isEmpty else { return reject("emptyRoot") }
+        if let value = root["setupComplete"], !(value is [String: Any]) { return reject("setupCompleteNotObject") }
+        if let value = root["serverContent"], !(value is [String: Any]) { return reject("serverContentNotObject") }
+        if let value = root["error"], !(value is [String: Any]) { return reject("errorNotObject") }
         var events: [GeminiLiveServerEvent] = []
 
         if root["setupComplete"] != nil {
@@ -101,13 +160,16 @@ enum GeminiLiveServerEvent: Sendable, Equatable {
         if let errorObj = root["error"] as? [String: Any] {
             let code = errorObj["code"] as? Int
             let message = (errorObj["message"] as? String) ?? "Gemini Live STT server error"
-            return [.serverError(code: code, message: DiagnosticReportRedactor.redact(message))]
+            let status = errorObj["status"] as? String ?? ""
+            return [.serverError(code: code, message: safeSummary(status + " " + message))]
         }
 
         if let sc = root["serverContent"] as? [String: Any] {
-            guard !sc.isEmpty, sc["turnComplete"] == nil || sc["turnComplete"] is Bool,
-                  sc["inputTranscription"] == nil || sc["inputTranscription"] is [String: Any]
-            else { return [.interrupted] }
+            guard !sc.isEmpty else { return reject("emptyServerContent") }
+            if let value = sc["turnComplete"], !(value is Bool) { return reject("turnCompleteNotBool") }
+            if let value = sc["inputTranscription"], !(value is [String: Any]) {
+                return reject("inputTranscriptionNotObject")
+            }
             if (sc["interrupted"] as? Bool) == true {
                 events.append(.interrupted)
             } else if (sc["turnComplete"] as? Bool) == true {
@@ -382,7 +444,13 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
             Task { await self.cancel() }
         }
         try Task.checkCancellation()
-        return try Self.makeValidatedResult(from: transcript)
+        do {
+            return try Self.makeValidatedResult(from: transcript)
+        } catch {
+            latency?.set("liveFailureStage", "finalize")
+            latency?.set("liveFallbackReason", "invalidTranscript")
+            throw error
+        }
     }
 
     public func cancel() async {
@@ -486,8 +554,10 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
             // Drain the pre-setup backlog before processing a queued end event.
             await writerTask?.value
 
+        case .malformedResponse:
+            transitionToFailed(STTError.liveRecognitionFailed, reason: "malformedResponse")
         case .interrupted:
-            transitionToFailed(STTError.liveRecognitionFailed)
+            transitionToFailed(STTError.liveRecognitionFailed, reason: "interrupted")
 
         case let .turnComplete(transcript):
             guard case .finishing = state, let transcript, !transcript.isEmpty else {
@@ -501,7 +571,8 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
         case let .serverError(code, message):
             let err: Error = code.map { STTError.httpError(statusCode: $0, message: message) }
                 ?? STTError.liveRecognitionFailed
-            transitionToFailed(err)
+            latency?.set("serverError", (code.map { String($0) + "_" } ?? "") + message)
+            transitionToFailed(err, reason: "serverError")
 
         case .ignored:
             break
@@ -515,9 +586,19 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
         resumeAllCompletionWaiters(with: .success(transcript))
     }
 
-    private func transitionToFailed(_ error: Error) {
+    private func transitionToFailed(_ error: Error, reason: String? = nil) {
         guard !isTerminal else { return }
-        if case .connecting = state { latency?.record("liveSetupMs", since: setupStart) }
+        let stage: String
+        if case .connecting = state {
+            latency?.record("liveSetupMs", since: setupStart)
+            stage = "handshake"
+        } else {
+            stage = finishRequested ? "finalize" : "streaming"
+        }
+        latency?.set("liveFailureStage", stage)
+        latency?.set("liveBeforeRelease", String(latency?.hasReleased == false))
+        if let reason { latency?.set("liveFallbackReason", reason) }
+        if let summary = task.closeSummary { latency?.setIfAbsent("serverError", summary) }
         state = .failed(error)
         cleanupSocket()
         resumeAllCompletionWaiters(with: .failure(error))
@@ -533,6 +614,9 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
 
     private func cleanupSocket() {
         guard !socketClosed else { return }
+        // Capture the peer's close code before sending our normal closure.
+        if let code = task.closeCode { latency?.set("closeCode", String(code)) }
+        if let status = task.upgradeStatus { latency?.set("upgradeStatus", String(status)) }
         socketClosed = true
         pendingPCM = Data()
         deadlineTask?.cancel()

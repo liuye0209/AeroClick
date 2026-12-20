@@ -338,7 +338,13 @@ public enum DiagnosticReportBuilder: Sendable {
         lines.append("--- Routing & Config Summary (Redacted) ---")
         lines.append("Interaction Mode: \(config.interactionMode.rawValue)")
         lines.append("STT Strategy: \(config.voice.sttStrategy.rawValue) | Model: \(config.voice.sttModel) | Endpoint: \(config.voice.sttEndpointURL)")
-        lines.append("LLM Provider: \(config.activeProvider.rawValue) | Text Model: \(config.providers.openAICompatible.model)")
+        let textModel = switch config.effectiveTextProvider {
+        case .openAICompatible: config.providers.openAICompatible.model
+        case .gemini: config.providers.gemini.model
+        case .claude: config.providers.claude.model
+        case .cliBridge: "default"
+        }
+        lines.append("LLM Provider: \(config.effectiveTextProvider.rawValue) | Text Model: \(textModel)")
         if let dry = dryRunResult {
             lines.append("Last Dry-Run: stage=\(dry.matchedStage.rawValue) cmd=\"\(dry.command)\" -> \(dry.summary)")
         }

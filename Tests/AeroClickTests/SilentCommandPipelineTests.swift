@@ -374,6 +374,7 @@ struct SilentCommandPipelineTests {
         let task = pipeline.endListeningAndExecute()
         await task?.value
 
+        #expect(pipeline.latency.summary.contains("turnOutcome=emptyAudio"))
         #expect(await stt.callCount == 0)
         #expect(await llm.callCount == 0)
         #expect(hud.clearCount >= 1)
@@ -1331,7 +1332,15 @@ struct SilentCommandPipelineTests {
             via: .llm
         )
         #expect(visionMissingGemini.category == "llm_vision_missing_api_key")
-        #expect(visionMissingGemini.hudMessage == "缺少 Gemini API Key（视觉模式）")
+        let textMissingGemini = SilentCommandPipeline.describeExecutionFailure(
+            AIProviderError.missingAPIKey("GEMINI_API_KEY"), via: .llm)
+        let sttMissingGemini = STTError.hudMessage(for: STTError.missingAPIKey(envVar: "GEMINI_API_KEY"))
+        for (stage, hud) in [("STT", sttMissingGemini), ("文本/AX", textMissingGemini.hudMessage),
+                             ("视觉", visionMissingGemini.hudMessage)] {
+            for token in [stage, "Gemini", "缺少", "钥匙串", "配置", "环境变量"] {
+                #expect(hud.contains(token))
+            }
+        }
 
         let unsupportedClaude = SilentCommandPipeline.describeExecutionFailure(
             AIProviderError.unsupportedProvider("Claude 原生协议暂未实现，请改用 openAICompatible 中转或 cliBridge"),

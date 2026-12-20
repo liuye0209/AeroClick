@@ -10,6 +10,8 @@ actor MockLiveWebSocketTask: LiveWebSocketTasking {
         case afterEnd(String)
     }
 
+    nonisolated let closeCode: Int? = 1008
+    nonisolated let upgradeStatus: Int? = 101
     private(set) var resumed = false
     private(set) var sentStrings: [String] = []
     private(set) var cancelCount = 0
@@ -138,6 +140,36 @@ final class MockLiveWebSocketConnector: LiveWebSocketConnecting, @unchecked Send
 
 @Suite("Phase 2A: GeminiLiveSTTProvider Streaming & Persistent Pool")
 struct GeminiLiveSTTProviderTests {
+    @Test(arguments: ["handshake", "streaming", "finalize"])
+    func liveFailureCapturesStageAndSafeSocketDetails(stage: String) async throws {
+        let rejection = #"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"unknown field inputAudioTranscription token=privateFixture audio=mockPCM"}}"#
+        let setup = MockLiveWebSocketTask.RecvStep.message(#"{"setupComplete":{}}"#)
+        let steps: [MockLiveWebSocketTask.RecvStep] = switch stage {
+        case "handshake": [.message(rejection)]
+        case "streaming": [setup, .message(#"{"serverContent":{"interrupted":true}}"#)]
+        default: [setup, .afterEnd("bad json")]
+        }
+        let socket = MockLiveWebSocketTask(receiveSteps: steps)
+        let trace = TurnLatency()
+        let session = try await TurnLatency.$current.withValue(trace) {
+            try await GeminiLiveSTTProvider(endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+                connector: MockLiveWebSocketConnector(tasks: [socket])).startSession()
+        }
+        if stage == "streaming" { await socket.checkClosedOnce() }
+        await #expect(throws: STTError.self) { _ = try await session.finish() }
+        let summary = trace.summary
+        #expect(summary.contains("liveFailureStage=" + stage))
+        #expect(summary.contains("closeCode=1008"))
+        #expect(summary.contains("upgradeStatus=101"))
+        #expect(!summary.contains("privateFixture"))
+        #expect(!summary.contains("mockPCM"))
+        switch stage {
+        case "handshake": #expect(summary.contains("serverError=400_INVALID_ARGUMENT_inputAudioTranscription"))
+        case "streaming": #expect(summary.contains("liveFallbackReason=interrupted"))
+        default: #expect(summary.contains("liveFallbackReason=malformedResponse"))
+        }
+    }
+
     @Test("Neither a disconnect, activity end nor a timeout commits unfinished speech")
     func incompleteTranscriptFails() async throws {
         for end in [MockLiveWebSocketTask.RecvStep.error(URLError(.networkConnectionLost)), .hang] {
@@ -411,5 +443,40 @@ struct GeminiLiveSTTProviderTests {
         let a = URLSessionHTTPTransport.shared
         let b = URLSessionHTTPTransport(timeoutInterval: 20)
         #expect(a.underlyingSession === b.underlyingSession)
+    }
+}
+
+@Test func liveRejectFingerprint() {
+    let frame = #"{"privateName":"hidden","serverContent":{"inputTranscription":{"text":"私密"},"turnComplete":"bad","privateField":"hidden"}}"#
+    let cases: [(LiveWebSocketMessage, String, Bool)] = [
+        (.data(Data([0xff])), "invalidJSON", false),
+        (.string("[]"), "rootNotObject", true),
+        (.string("{}"), "emptyRoot", true),
+        (.string(#"{"setupComplete":null}"#), "setupCompleteNotObject", true),
+        (.string(#"{"serverContent":false}"#), "serverContentNotObject", true),
+        (.string(#"{"error":"hidden"}"#), "errorNotObject", true),
+        (.string(#"{"serverContent":{}}"#), "emptyServerContent", true),
+        (.string(#"{"serverContent":{"inputTranscription":1}}"#), "inputTranscriptionNotObject", true),
+        (.string(frame), "turnCompleteNotBool", true)
+    ]
+    for (message, branch, parsed) in cases {
+        var logs = [String]()
+        let events = GeminiLiveServerEvent.parse(message: message) { logs.append($0) }
+        #expect(events == [.malformedResponse])
+        #expect(logs.count == 1)
+        let log = logs.first ?? ""
+        #expect(log.contains("rejectBranch=\(branch)"))
+        #expect(log.contains("jsonParsed=\(parsed)"))
+        #expect(!log.contains("hidden") && !log.contains("私密") && !log.contains("private"))
+        if branch == "turnCompleteNotBool" {
+            #expect(log.contains("frameType=string byteLength=\(frame.utf8.count)"))
+            #expect(log.contains("topLevelKeys=[serverContent,unknown(1)]"))
+            #expect(log.contains("serverContentKeys=[inputTranscription,turnComplete,unknown(1)]"))
+        } else if !parsed {
+            #expect(log.contains("frameType=data byteLength=1"))
+        }
+    }
+    _ = GeminiLiveServerEvent.parse(message: .string(#"{"setupComplete":{}}"#)) { _ in
+        Issue.record("valid frame emitted rejection")
     }
 }
