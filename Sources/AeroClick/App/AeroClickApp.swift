@@ -48,7 +48,7 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
 
         let overlay = OverlayPanelController()
         let notchCapsule = NotchCapsuleController()
-        let triggerKeyCode = RightOptionStateMachine.resolvedTriggerKeyCode()
+        let triggerKeyCode = RightOptionStateMachine.rightOptionKeyCode
         let triggerDisplay = RightOptionStateMachine(triggerKeyCode: triggerKeyCode).displayShortcut
         let menuBar = MenuBarController(
             overlayController: overlay,
@@ -94,6 +94,7 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
             aiProvider: aiProvider,
             actionExecutor: actionExecutor,
             hud: notchCapsule,
+            triggerMode: config.voice.triggerMode,
             safetyMode: config.interactionMode,
             recipeCache: recipeCache,
             recipePersistenceURL: RecipeCacheStore.defaultRecipesURL,
@@ -383,7 +384,7 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
             commandPipeline?.setSafetyMode(mode)
         }
 
-        let trigger = RightOptionEventTapController(triggerKeyCode: triggerKeyCode) { [weak commandPipeline, weak overlay] event in
+        let trigger = RightOptionEventTapController(triggerKeyCode: triggerKeyCode, mode: config.voice.triggerMode) { [weak commandPipeline, weak overlay] event in
             Task { @MainActor in
                 switch event {
                 case .beginListening:
@@ -444,7 +445,7 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
             Self.logger.error("Right Option .defaultTap failed to start (missing Accessibility / Input Monitoring)")
             notchCapsule.showStatus("⚠️ \(triggerDisplay) 监听未启动：请检查辅助功能权限", durationSeconds: 5.0)
         } else {
-            notchCapsule.showStartupHUD(triggerDisplay: triggerDisplay)
+            notchCapsule.showStartupHUD(triggerDisplay: triggerDisplay, mode: config.voice.triggerMode)
         }
     }
 

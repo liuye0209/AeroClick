@@ -395,8 +395,8 @@ public final class NotchCapsuleController: NSObject, SilentHUDFeedback {
         }
     }
 
-    public func showStartupHUD(triggerDisplay: String = "右 ⌥") {
-        showStatus("AeroClick 已就绪 (按住 \(triggerDisplay))", durationSeconds: 1.5)
+    public func showStartupHUD(triggerDisplay: String = "右 ⌥", mode: VoiceTriggerMode = .tapToTalk) {
+        showStatus("AeroClick 已就绪 (\(mode.hint) \(triggerDisplay))", durationSeconds: 1.5)
     }
 
     public func clear() {

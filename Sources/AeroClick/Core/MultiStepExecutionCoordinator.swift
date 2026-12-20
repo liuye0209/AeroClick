@@ -27,6 +27,9 @@ final class MultiStepExecutionCoordinator {
     private var timeout: Task<Void, Never>?
     private(set) var evidence = ""
     private var rechecking = false
+    private var expectedBundles: Set<String> = []
+    private var lastObservation: ConfirmationWindow?
+    private var awaitingSwitch: ConfirmationWindow?
 
     func startDeadline(_ expire: @escaping @MainActor () -> Void) {
         timeout = Task { [deadline] in
@@ -157,6 +160,19 @@ final class MultiStepExecutionCoordinator {
             }
             try checkForeground()
             let window = ConfirmationWindow(screen)
+            if let awaitingSwitch {
+                guard awaitingSwitch == window else { return .stopped("targetChanged", "确认期间目标已变化") }
+                self.awaitingSwitch = nil
+                previous = nil
+                unchanged = 0
+            } else if let lastObservation, lastObservation.bundle != window.bundle,
+                      !expectedBundles.contains(window.bundle?.lowercased() ?? "") {
+                awaitingSwitch = window
+                let name = String((window.bundle ?? window.app).prefix(60))
+                return .confirm([], "已切换到 \(name)，按 ↵ 继续或 Esc 取消", window)
+            }
+            lastObservation = window
+            expectedBundles.removeAll()
             if let previous, !rechecking {
                 guard let hash = screen.frameHash else { throw ActionExecutionError.safeModeActive(.perceptionFailed) }
                 unchanged = previous.window == window && ImageHasher.isUnchanged(previous.hash, hash) ? unchanged + 1 : 0
@@ -236,6 +252,7 @@ final class MultiStepExecutionCoordinator {
             failureStage = "actionFailed"
             executor.updateElementMap(screen.elementMap)
             lastActions = actions
+            expectedBundles = ExecutionSafetyPolicy.expectedBundles(after: actions.last)
             let outcome = try await execute(actions)
             try validate()
             switch outcome {

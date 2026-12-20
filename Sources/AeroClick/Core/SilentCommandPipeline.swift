@@ -227,7 +227,11 @@ public final class SilentCommandPipeline {
     public var onSafeModeChanged: (@MainActor (AeroErrorCode?) -> Void)?
     public var onActivityChanged: (@MainActor (TriggerPipelineActivity) -> Void)?
     public private(set) var lastAdapterMetric: AdapterExecutionMetric?
-    private var isRecording = false
+    private let triggerMode: VoiceTriggerMode
+    private var endpoint: RecordingEndpoint?
+    private var isRecording = false {
+        didSet { if !isRecording { endpoint?.cancel(); endpoint = nil } }
+    }
     private var isExecutingForegroundTurn = false
     private var activeExecutionTask: Task<Void, Never>?
     private var slowBrainTask: Task<Void, Never>?
@@ -265,6 +269,7 @@ public final class SilentCommandPipeline {
         aiProvider: any PureActionLLMProvider,
         actionExecutor: ActionExecutor,
         hud: any SilentHUDFeedback,
+        triggerMode: VoiceTriggerMode = .tapToTalk,
         safetyMode: ExecutionSafetyMode = .execute,
         recipeCache: RecipeCache = .withBuiltInRecipes,
         recipePersistenceURL: URL? = nil,
@@ -287,6 +292,7 @@ public final class SilentCommandPipeline {
         self.liveSTTProvider = liveSTTProvider
         self.aiProvider = aiProvider
         self.actionExecutor = actionExecutor
+        self.triggerMode = triggerMode
         self.hud = hud
         self.stateMachine = AssistantStateMachine(phase: .idle, safetyMode: safetyMode)
         self.recipeCache = recipeCache
@@ -408,12 +414,8 @@ public final class SilentCommandPipeline {
             let pump = TurnLatency.$current.withValue(latency) {
                 LiveAudioPump(provider: liveProvider, maxPCMBytes: recorder.maxPCMBytes)
             }
-            recorder.setPCMChunkHandler { chunk in
-                pump.enqueueSync(chunk)
-            }
             livePump = pump
         } else {
-            recorder.setPCMChunkHandler(nil)
             livePump = nil
             if liveFailures >= 2 {
                 latency.set("liveFallbackReason", "circuitOpen")
@@ -421,6 +423,16 @@ public final class SilentCommandPipeline {
             }
         }
 
+        let turn = activeTurnID
+        let endpoint = RecordingEndpoint(mode: triggerMode, maxBytes: recorder.maxPCMBytes) { [weak self] in
+            guard let self, self.activeTurnID == turn else { return }
+            self.endListeningAndExecute()
+        }
+        self.endpoint = endpoint
+        recorder.setPCMChunkHandler { chunk in
+            livePump?.enqueueSync(chunk)
+            endpoint.consume(chunk)
+        }
         do {
             try recorder.startRecording()
             activeLiveAudioPump = livePump

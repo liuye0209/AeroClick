@@ -77,15 +77,18 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     public static let defaultHoldConfirmNanoseconds: UInt64 = 180_000_000 // 180 ms
     public static let fallbackKeyCodeDefaultsKey = "aeroclick.fallbackPTTKeyCode"
 
+    private let mode: VoiceTriggerMode
     public let triggerKeyCode: UInt16
     public private(set) var activity: TriggerPipelineActivity = .idle
     public private(set) var isHoldingTrigger = false
     public private(set) var isHoldDirty = false
     public private(set) var isHoldConfirmedListening = false
     public private(set) var activeHoldToken: UInt64 = 0
+    private var downKeys: Set<UInt16> = []
     private var heldConfirmations: Set<UInt16> = []
 
-    public init(triggerKeyCode: UInt16 = RightOptionStateMachine.rightOptionKeyCode) {
+    public init(triggerKeyCode: UInt16 = RightOptionStateMachine.rightOptionKeyCode, mode: VoiceTriggerMode = .pushToTalk) {
+        self.mode = mode
         self.triggerKeyCode = triggerKeyCode
     }
 
@@ -123,6 +126,8 @@ public struct RightOptionStateMachine: Sendable, Equatable {
         }
 
         if targetDown {
+            // Releasing another modifier must not turn a chord into a fresh tap.
+            if mode == .tapToTalk && !isHoldingTrigger && keyCode != triggerKeyCode { return .passthrough }
             if otherModDown {
                 if isHoldingTrigger {
                     return invalidateCurrentHold()
@@ -132,12 +137,12 @@ public struct RightOptionStateMachine: Sendable, Equatable {
 
             if !isHoldingTrigger {
                 isHoldingTrigger = true
-                isHoldDirty = false
+                isHoldDirty = mode == .tapToTalk && !downKeys.isEmpty
                 isHoldConfirmedListening = false
                 activeHoldToken &+= 1
                 return RightOptionTransition(
                     shouldSwallow: false,
-                    scheduleHoldTimerToken: activeHoldToken,
+                    scheduleHoldTimerToken: mode == .pushToTalk ? activeHoldToken : nil,
                     cancelHoldTimer: false,
                     emittedEvent: nil
                 )
@@ -158,6 +163,10 @@ public struct RightOptionStateMachine: Sendable, Equatable {
         isHoldConfirmedListening = false
         activeHoldToken &+= 1
 
+        if mode == .tapToTalk, !wasDirty, keyCode == triggerKeyCode {
+            return RightOptionTransition(emittedEvent: activity == .listening ? .endListening : .beginListening)
+        }
+
         if wasConfirmed && !wasDirty {
             return RightOptionTransition(
                 shouldSwallow: false,
@@ -176,7 +185,7 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     }
 
     public mutating func handleHoldTimerFired(token: UInt64) -> RightOptionTransition {
-        guard token == activeHoldToken, isHoldingTrigger, !isHoldDirty, !isHoldConfirmedListening else {
+        guard mode == .pushToTalk, token == activeHoldToken, isHoldingTrigger, !isHoldDirty, !isHoldConfirmedListening else {
             return .passthrough
         }
         isHoldConfirmedListening = true
@@ -193,6 +202,7 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     }
 
     mutating func handleKeyDown(keyCode: UInt16, rawFlags: UInt64, isRepeat: Bool) -> RightOptionTransition {
+        if mode == .tapToTalk { downKeys.insert(keyCode) }
         // Active-state Escape interception takes priority and swallows Escape.
         if keyCode == Self.escapeKeyCode {
             clearHeldConfirmations()
@@ -248,7 +258,8 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     }
 
     mutating func handleKeyUp(keyCode: UInt16) -> RightOptionTransition {
-        heldConfirmations.remove(keyCode) == nil ? .passthrough : .swallowed
+        downKeys.remove(keyCode)
+        return heldConfirmations.remove(keyCode) == nil ? .passthrough : .swallowed
     }
 
     public mutating func handleMouseDown() -> RightOptionTransition {
@@ -347,10 +358,11 @@ public final class RightOptionEventTapController: @unchecked Sendable {
 
     public init(
         triggerKeyCode: UInt16 = RightOptionStateMachine.resolvedTriggerKeyCode(),
+        mode: VoiceTriggerMode = .pushToTalk,
         holdConfirmNanoseconds: UInt64 = RightOptionStateMachine.defaultHoldConfirmNanoseconds,
         onEvent: @escaping @Sendable (RightOptionTriggerEvent) -> Void
     ) {
-        let machine = RightOptionStateMachine(triggerKeyCode: triggerKeyCode)
+        let machine = RightOptionStateMachine(triggerKeyCode: triggerKeyCode, mode: mode)
         self.displayShortcut = machine.displayShortcut
         self.holdConfirmNanoseconds = holdConfirmNanoseconds
         self.onEvent = onEvent
@@ -442,6 +454,7 @@ public final class RightOptionEventTapController: @unchecked Sendable {
             | (1 << CGEventType.leftMouseDown.rawValue)
             | (1 << CGEventType.rightMouseDown.rawValue)
             | (1 << CGEventType.otherMouseDown.rawValue)
+            | (1 << CGEventType.scrollWheel.rawValue)
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -511,16 +524,20 @@ public final class RightOptionEventTapController: @unchecked Sendable {
         let rawFlags = event.flags.rawValue
         let isRepeat = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
+        let mouseHeld = type == .flagsChanged && [.left, .right, .center].contains { (button: CGMouseButton) in
+            CGEventSource.buttonState(.combinedSessionState, button: button)
+        }
         let (transition, timerToCancel): (RightOptionTransition, DispatchWorkItem?) = lock.withLockUnchecked { state in
             let next: RightOptionTransition
             switch type {
             case .flagsChanged:
-                next = state.stateMachine.handleFlagsChanged(keyCode: keyCode, rawFlags: rawFlags)
+                let change = state.stateMachine.handleFlagsChanged(keyCode: keyCode, rawFlags: rawFlags)
+                next = mouseHeld && state.stateMachine.isHoldingTrigger ? state.stateMachine.handleMouseDown() : change
             case .keyDown:
                 next = state.stateMachine.handleKeyDown(keyCode: keyCode, rawFlags: rawFlags, isRepeat: isRepeat)
             case .keyUp:
                 next = state.stateMachine.handleKeyUp(keyCode: keyCode)
-            case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
                 next = state.stateMachine.handleMouseDown()
             default:
                 next = .passthrough

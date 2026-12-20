@@ -100,6 +100,12 @@ public struct ResolvedSecret: Sendable, Equatable {
     }
 }
 
+public enum VoiceTriggerMode: String, Codable, Sendable {
+    case tapToTalk, pushToTalk
+
+    var hint: String { self == .tapToTalk ? "点按" : "按住" }
+}
+
 public struct VoiceConfig: Codable, Sendable, Equatable {
     public var sttStrategy: STTStrategy
     public var sttEndpointURL: String
@@ -110,6 +116,7 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
     public var sttAPIKeyEnv: String
     public var sttAPIKey: String?
     public var localWhisperEndpoint: String?
+    public var triggerMode: VoiceTriggerMode
     public var pushToTalkHotkey: String
     public var allowExternalListenURL: Bool
 
@@ -123,6 +130,7 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
         case sttAPIKeyEnv
         case sttAPIKey
         case localWhisperEndpoint
+        case triggerMode
         case pushToTalkHotkey
         case allowExternalListenURL
     }
@@ -138,6 +146,7 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
         sttAPIKey: String? = nil,
         localWhisperEndpoint: String? = nil,
         pushToTalkHotkey: String,
+        triggerMode: VoiceTriggerMode = .tapToTalk,
         allowExternalListenURL: Bool = false
     ) {
         self.sttStrategy = sttStrategy
@@ -149,6 +158,7 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
         self.sttAPIKeyEnv = sttAPIKeyEnv
         self.sttAPIKey = sttAPIKey
         self.localWhisperEndpoint = localWhisperEndpoint
+        self.triggerMode = triggerMode
         self.pushToTalkHotkey = pushToTalkHotkey
         self.allowExternalListenURL = allowExternalListenURL
     }
@@ -164,6 +174,7 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
         self.sttAPIKeyEnv = try container.decode(String.self, forKey: .sttAPIKeyEnv)
         self.sttAPIKey = try container.decodeIfPresent(String.self, forKey: .sttAPIKey)
         self.localWhisperEndpoint = try container.decodeIfPresent(String.self, forKey: .localWhisperEndpoint)
+        self.triggerMode = try container.decodeIfPresent(VoiceTriggerMode.self, forKey: .triggerMode) ?? .tapToTalk
         self.pushToTalkHotkey = try container.decode(String.self, forKey: .pushToTalkHotkey)
         self.allowExternalListenURL = try container.decodeIfPresent(Bool.self, forKey: .allowExternalListenURL) ?? false
     }

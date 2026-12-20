@@ -64,7 +64,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         } else {
             button.title = "AC"
         }
-        button.toolTip = "AeroClick — 静默语音直控 (按住 \(triggerDisplay))"
+        button.toolTip = "AeroClick — 静默语音直控 (\(config.voice.triggerMode.hint) \(triggerDisplay))"
     }
 
     private func buildMenu() {
@@ -75,7 +75,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(statusHeaderItem)
         menu.addItem(memoryItem)
 
-        let pttItem = NSMenuItem(title: "开始语音聆听 (按住 \(triggerDisplay))", action: #selector(startVoiceListening), keyEquivalent: "")
+        let pttItem = NSMenuItem(title: "开始语音聆听 (\(config.voice.triggerMode.hint) \(triggerDisplay))", action: #selector(startVoiceListening), keyEquivalent: "")
         pttItem.target = self
         menu.addItem(pttItem)
         menu.addItem(withTitle: history.title, action: nil, keyEquivalent: "").submenu = history

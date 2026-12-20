@@ -70,12 +70,14 @@ struct OverlayStateTests {
         let state = OverlayState()
         let hudText = "AeroClick 已就绪 (⌥⌘D演示 / ⌥⌘I检测)"
 
+        let (dismissed, signal) = AsyncStream<Void>.makeStream()
+        state.onVisibilityChanged = { if !$0 { signal.finish() } }
         state.showTransientHUD(hudText, on: display, durationSeconds: 0.05)
 
         #expect(state.subtitle?.text == hudText)
         #expect((state.subtitle?.anchor.y ?? 0) >= display.safeTopInset + 18)
 
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        for await _ in dismissed {}
         #expect(state.subtitle == nil)
     }
 
@@ -107,8 +109,10 @@ struct OverlayStateTests {
         )
         let state = OverlayState()
         var events: [Bool] = []
+        let (dismissed, signal) = AsyncStream<Void>.makeStream()
         state.onVisibilityChanged = { visible in
             events.append(visible)
+            if !visible { signal.finish() }
         }
 
         state.showBox(CGRect(x: 10, y: 20, width: 100, height: 40), label: "[1] btn")
@@ -116,7 +120,7 @@ struct OverlayStateTests {
         #expect(events == [true])
         #expect(state.hasVisibleContent)
 
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        for await _ in dismissed {}
         #expect(state.boxes.isEmpty)
         #expect(state.subtitle == nil)
         #expect(!state.hasVisibleContent)

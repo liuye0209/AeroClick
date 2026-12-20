@@ -10,6 +10,19 @@ enum ExecutionSafetyPolicy {
         "github.com", "www.google.com", "www.baidu.com", "www.bilibili.com", "www.zhihu.com", "www.youtube.com"
     ]
 
+    @MainActor static func expectedBundles(after action: AssistantAction?) -> Set<String> {
+        switch action {
+        case let .openApp(name):
+            return Set(AppAliasResolver.resolve(name).bundleIdentifiers.map { $0.lowercased() })
+        case let .openURL(raw):
+            guard let url = LocalFastPath.sanitizeWebURL(raw),
+                  let handler = NSWorkspace.shared.urlForApplication(toOpen: url),
+                  let id = Bundle(url: handler)?.bundleIdentifier else { return [] }
+            return [id.lowercased()]
+        default: return []
+        }
+    }
+
     static func risk(_ action: AssistantAction) -> String? {
         switch action {
         case let .openApp(name):
