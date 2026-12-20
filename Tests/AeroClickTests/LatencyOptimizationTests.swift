@@ -283,6 +283,31 @@ struct LatencyOptimizationTests {
         #expect(launcher.openedApps == ["微信"])
     }
 
+    @Test(arguments: [false, true])
+    @MainActor
+    func liveCircuitSkipsOnlyRepeatedFailures(cancel: Bool) async {
+        let error: any Error = cancel ? CancellationError() : STTError.networkTimeout
+        let live = ScriptedLiveSTTProvider(session: ScriptedLiveSession(outcome: .failure(error)))
+        let batch = DelayedBatchSTT(transcript: "打开微信")
+        let pipeline = streamingPipeline(StreamingMockRecorder(), batch: batch, live: live,
+                                         launcher: LatencyMockLauncher(), hud: LatencyMockHUD())
+        for _ in 0..<3 {
+            pipeline.beginListening()
+            await pipeline.endListeningAndExecute()?.value
+        }
+        #expect(await live.startCount == (cancel ? 3 : 2))
+        #expect(await batch.callCount == 3)
+        let summary = pipeline.latency.summary
+        #expect(summary.contains("sttTransport=cloudGemini "))
+        #expect(summary.contains(cancel ? "liveFallbackReason=cancelled" : "liveFallbackReason=circuitOpen"))
+        #expect(!summary.contains("打开微信"))
+    }
+
+    @Test(arguments: ["bad", "{}", #"{"setupComplete":false}"#, #"{"serverContent":{"turnComplete":"yes"}}"#])
+    func malformedLiveIsTerminal(frame: String) {
+        #expect(GeminiLiveServerEvent.parse(message: .string(frame)) == [.interrupted])
+    }
+
     @MainActor
     private func streamingPipeline(
         _ recorder: StreamingMockRecorder,

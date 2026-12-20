@@ -280,6 +280,7 @@ public enum DiagnosticReportBuilder: Sendable {
         let timestamp = ISO8601DateFormatter().string(from: Date())
         var lines: [String] = [
             "=== AeroClick Diagnostic Report ===",
+            "Turn timing: \(TurnLatency.latestSummary)",
             "Timestamp: \(timestamp)",
             "macOS: \(osVersion)",
             "Bundle ID: \(bundleIdentifier)",

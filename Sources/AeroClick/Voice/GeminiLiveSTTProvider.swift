@@ -85,9 +85,13 @@ enum GeminiLiveServerEvent: Sendable, Equatable {
             rawData = data
         }
         guard let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
-            return [.ignored]
+            return [.interrupted]
         }
 
+        guard !root.isEmpty,
+              root["setupComplete"] == nil || root["setupComplete"] is [String: Any],
+              root["serverContent"] == nil || root["serverContent"] is [String: Any],
+              root["error"] == nil || root["error"] is [String: Any] else { return [.interrupted] }
         var events: [GeminiLiveServerEvent] = []
 
         if root["setupComplete"] != nil {
@@ -97,10 +101,13 @@ enum GeminiLiveServerEvent: Sendable, Equatable {
         if let errorObj = root["error"] as? [String: Any] {
             let code = errorObj["code"] as? Int
             let message = (errorObj["message"] as? String) ?? "Gemini Live STT server error"
-            events.append(.serverError(code: code, message: DiagnosticReportRedactor.redact(message)))
+            return [.serverError(code: code, message: DiagnosticReportRedactor.redact(message))]
         }
 
         if let sc = root["serverContent"] as? [String: Any] {
+            guard !sc.isEmpty, sc["turnComplete"] == nil || sc["turnComplete"] is Bool,
+                  sc["inputTranscription"] == nil || sc["inputTranscription"] is [String: Any]
+            else { return [.interrupted] }
             if (sc["interrupted"] as? Bool) == true {
                 events.append(.interrupted)
             } else if (sc["turnComplete"] as? Bool) == true {
@@ -304,6 +311,8 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
     private let setupTimeoutNanoseconds: UInt64
     private let finalizationTimeoutNanoseconds: UInt64
 
+    private let latency = TurnLatency.current
+    private let setupStart = ContinuousClock.now
     private var state: State = .connecting
     private var pendingPCM = Data()
     private var receiveLoopTask: Task<Void, Never>?
@@ -469,6 +478,7 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
                 return
             }
             guard !isTerminal else { return }
+            latency?.record("liveSetupMs", since: setupStart)
             state = .streaming
             deadlineTask?.cancel()
             if finishRequested { armDeadline(setup: false) }
@@ -507,6 +517,7 @@ public actor GeminiLiveSTTSession: LiveSTTSession {
 
     private func transitionToFailed(_ error: Error) {
         guard !isTerminal else { return }
+        if case .connecting = state { latency?.record("liveSetupMs", since: setupStart) }
         state = .failed(error)
         cleanupSocket()
         resumeAllCompletionWaiters(with: .failure(error))

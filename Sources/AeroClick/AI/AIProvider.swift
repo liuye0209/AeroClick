@@ -212,6 +212,9 @@ public struct OpenAICompatibleProvider: PureActionLLMProvider {
         perception: CompiledPerception,
         optionalVisionJPEG: Data?
     ) async throws -> [AssistantAction] {
+        let start = ContinuousClock.now
+        TurnLatency.current?.set("plannerModel", config.model)
+        defer { TurnLatency.current?.record("llmMs", since: start) }
         let base = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: "\(base)/chat/completions") else {
             throw AIProviderError.invalidEndpoint(config.baseURL)
@@ -322,6 +325,9 @@ public struct GeminiProvider: PureActionLLMProvider {
         perception: CompiledPerception,
         optionalVisionJPEG: Data?
     ) async throws -> [AssistantAction] {
+        let start = ContinuousClock.now
+        TurnLatency.current?.set("plannerModel", config.model)
+        defer { TurnLatency.current?.record("llmMs", since: start) }
         let base = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let model = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty,
@@ -418,6 +424,9 @@ public struct CLIBridgeProvider: PureActionLLMProvider {
         perception: CompiledPerception,
         optionalVisionJPEG: Data?
     ) async throws -> [AssistantAction] {
+        let start = ContinuousClock.now
+        TurnLatency.current?.set("plannerModel", "cliBridge")
+        defer { TurnLatency.current?.record("llmMs", since: start) }
         let prompt = """
         \(PureActionSystemPrompt.staticPrompt)
 

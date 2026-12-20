@@ -148,6 +148,25 @@ public final class SilentCommandPipeline {
 
     private let recorder: any VoiceRecorder
     private let sttProvider: any STTProvider
+    private var liveFailures = 0
+    private(set) var latency = TurnLatency()
+
+    private func noteLiveFailure(_ error: Error, turn: UUID) {
+        guard turn == activeTurnID, !Task.isCancelled else { return }
+        let reason: String
+        switch error {
+        case is CancellationError: reason = "cancelled"
+        case STTError.networkError(URLError.cancelled.rawValue, _): reason = "cancelled"
+        case STTError.networkTimeout: reason = "timeout"
+        case STTError.emptyTranscript: reason = "missingFinalTranscript"
+        case let STTError.httpError(code, _): reason = "http_\(code)"
+        case let STTError.networkError(code, _): reason = "network_\(code)"
+        default: reason = "invalidOrInterrupted"
+        }
+        if reason != "cancelled" { liveFailures += 1 }
+        latency.set("liveFallbackReason", reason)
+    }
+
     private let liveSTTProvider: (any LiveSTTProvider)?
     private let aiProvider: any PureActionLLMProvider
     private let actionExecutor: ActionExecutor
@@ -320,6 +339,8 @@ public final class SilentCommandPipeline {
     private func executeBatch(
         _ actions: [AssistantAction], on display: DisplayBounds, confirmFirstAction: Bool = false
     ) async throws -> ActionBatchOutcome {
+        let actionStart = ContinuousClock.now
+        defer { TurnLatency.current?.record("actionMs", since: actionStart) }
         var machine = stateMachine
         let mode = machine.safetyMode
         let reason = machine.safeModeReason
@@ -377,8 +398,11 @@ public final class SilentCommandPipeline {
         onBeginListeningPrewarm?()
 
         let livePump: LiveAudioPump?
-        if let liveProvider = liveSTTProvider {
-            let pump = LiveAudioPump(provider: liveProvider, maxPCMBytes: recorder.maxPCMBytes)
+        latency = TurnLatency()
+        if let liveProvider = liveSTTProvider, liveFailures < 2 {
+            let pump = TurnLatency.$current.withValue(latency) {
+                LiveAudioPump(provider: liveProvider, maxPCMBytes: recorder.maxPCMBytes)
+            }
             recorder.setPCMChunkHandler { chunk in
                 pump.enqueueSync(chunk)
             }
@@ -386,6 +410,10 @@ public final class SilentCommandPipeline {
         } else {
             recorder.setPCMChunkHandler(nil)
             livePump = nil
+            if liveFailures >= 2 {
+                latency.set("liveFallbackReason", "circuitOpen")
+                AeroLogger.audio.warning("Live STT bypassed after two failures: circuitOpen")
+            }
         }
 
         do {
@@ -439,7 +467,10 @@ public final class SilentCommandPipeline {
         let turnStart = ContinuousClock.now
         let livePump = activeLiveAudioPump
         activeLiveAudioPump = nil
+        let latency = self.latency
+        latency.publish()
         let wavData = recorder.stopRecording()
+        latency.record("audioStopMs", since: turnStart)
         recorder.setPCMChunkHandler(nil)
 
         if recorder.recordingLimitExceeded || livePump?.recordingLimitExceeded == true ||
@@ -492,55 +523,67 @@ public final class SilentCommandPipeline {
         notifyActivityChanged()
 
         let outerTask = Task { @MainActor [weak self] in
+            defer { latency.log() }
             guard !Task.isCancelled, self?.activeTurnID == turnID else {
                 livePump?.cancel()
                 return
             }
-            let innerTask = await runner.startNewTurn { [weak self] in
-                guard !Task.isCancelled, await self?.activeTurnID == turnID else { return }
-                do {
-                    let sttStart = ContinuousClock.now
-                    let result: STTResult
-                    let sttModeLabel: String
-                    if let livePump {
+            let innerTask = await TurnLatency.$current.withValue(latency) {
+                await runner.startNewTurn { [weak self] in
+                    guard !Task.isCancelled, await self?.activeTurnID == turnID else { return }
+                    do {
+                        let sttStart = ContinuousClock.now
+                        let result: STTResult
+                        let sttModeLabel: String
                         do {
-                            result = try await livePump.finish()
-                            sttModeLabel = "live"
-                        } catch {
-                            try Task.checkCancellation()
-                            guard await self?.activeTurnID == turnID else { throw CancellationError() }
-                            AeroLogger.audio.warning("Live STT unavailable, retrying with complete batch WAV")
-                            result = try await stt.transcribe(wavData: wavData)
-                            sttModeLabel = "batch_fallback"
+                            defer { latency.record("sttTotalMs", since: sttStart) }
+                            if let livePump {
+                                do {
+                                    defer { latency.record("liveFinalizeMs", since: sttStart) }
+                                    result = try await livePump.finish()
+                                    sttModeLabel = "live"
+                                } catch {
+                                    try Task.checkCancellation()
+                                    guard await self?.activeTurnID == turnID else { throw CancellationError() }
+                                    await self?.noteLiveFailure(error, turn: turnID)
+                                    try Task.checkCancellation()
+                                    let fallback = ContinuousClock.now
+                                    defer { latency.record("sttFallbackMs", since: fallback) }
+                                    AeroLogger.audio.warning("Live STT unavailable, retrying with complete batch WAV")
+                                    result = try await stt.transcribe(wavData: wavData)
+                                    sttModeLabel = "batch_fallback"
+                                }
+                            } else {
+                                result = try await stt.transcribe(wavData: wavData)
+                                sttModeLabel = "batch"
+                            }
                         }
-                    } else {
-                        result = try await stt.transcribe(wavData: wavData)
-                        sttModeLabel = "batch"
-                    }
-                    let sttMs = Self.elapsedMilliseconds(since: sttStart)
-                    guard !Task.isCancelled else { return }
-                    guard STTTranscriptCleaner.cleanAndValidate(result.text) != nil else {
-                        throw STTError.emptyTranscript
-                    }
-                    _ = await self?.executeTranscriptInternal(
-                        result.text,
-                        sttMs: sttMs,
-                        sttMode: sttModeLabel,
-                        turnStart: turnStart,
-                        turnID: turnID
-                    )
-                } catch {
-                    livePump?.cancel()
-                    guard !Task.isCancelled else { return }
-                    let hudMessage = STTError.hudMessage(for: error)
-                    AeroLogger.audio.error(
-                        "STT pipeline failed: hud=\(hudMessage, privacy: .public) detail=\(String(describing: error), privacy: .public)"
-                    )
-                    await MainActor.run {
-                        guard self?.activeTurnID == turnID, !Task.isCancelled else { return }
-                        self?.stateMachine.resetToIdle()
-                        self?.notifyActivityChanged()
-                        self?.hud.showStatus(hudMessage, durationSeconds: 2.5)
+                        latency.set("sttTransport", result.provider.rawValue)
+                        let sttMs = Self.elapsedMilliseconds(since: sttStart)
+                        guard !Task.isCancelled else { return }
+                        guard STTTranscriptCleaner.cleanAndValidate(result.text) != nil else {
+                            throw STTError.emptyTranscript
+                        }
+                        _ = await self?.executeTranscriptInternal(
+                            result.text,
+                            sttMs: sttMs,
+                            sttMode: sttModeLabel,
+                            turnStart: turnStart,
+                            turnID: turnID
+                        )
+                    } catch {
+                        livePump?.cancel()
+                        guard !Task.isCancelled else { return }
+                        let hudMessage = STTError.hudMessage(for: error)
+                        AeroLogger.audio.error(
+                            "STT pipeline failed: hud=\(hudMessage, privacy: .public) detail=\(String(describing: error), privacy: .public)"
+                        )
+                        await MainActor.run {
+                            guard self?.activeTurnID == turnID, !Task.isCancelled else { return }
+                            self?.stateMachine.resetToIdle()
+                            self?.notifyActivityChanged()
+                            self?.hud.showStatus(hudMessage, durationSeconds: 2.5)
+                        }
                     }
                 }
             }
@@ -756,6 +799,7 @@ public final class SilentCommandPipeline {
             return .emptyTranscript
         }
 
+        if sttMode == "live" { liveFailures = 0 }
         let display = displayProvider()
         let activeBundleID = activeBundleProvider()
 
@@ -774,7 +818,7 @@ public final class SilentCommandPipeline {
                 case .completed:
                     let totalMs = Self.elapsedMilliseconds(since: turnStart)
                     AeroLogger.trigger.info(
-                        "Pipeline timing: via=app_adapter adapter=\(adapterName, privacy: .public) adapterMs=\(adapterMs, privacy: .public) sttMs=\(sttMs, privacy: .public) perceiveMs=0 llmMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
+                        "Pipeline timing: via=app_adapter adapter=\(adapterName, privacy: .public) adapterMs=\(adapterMs, privacy: .public) sttMs=\(sttMs, privacy: .public) perceiveMs=0 planningWithLookMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
                     )
                     hud.showStatus(adapterMatch.hudSummary, durationSeconds: Self.defaultHUDDurationSeconds)
                     return .appAdapterExecuted(adapterMatch)
@@ -825,7 +869,7 @@ public final class SilentCommandPipeline {
             if fastMatch.isStopCommand {
                 let totalMs = Self.elapsedMilliseconds(since: turnStart)
                 AeroLogger.trigger.info(
-                    "Pipeline timing: via=fast-path sttMs=\(sttMs, privacy: .public) perceiveMs=0 llmMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
+                    "Pipeline timing: via=fast-path sttMs=\(sttMs, privacy: .public) perceiveMs=0 planningWithLookMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
                 )
                 pendingConfirmation = nil
                 slowBrainTask?.cancel()
@@ -867,7 +911,7 @@ public final class SilentCommandPipeline {
                         }
                         let totalMs = Self.elapsedMilliseconds(since: turnStart)
                         AeroLogger.trigger.info(
-                            "Pipeline timing: via=fast-path sttMs=\(sttMs, privacy: .public) perceiveMs=0 llmMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public) hud=\(fastMatch.hudSummary, privacy: .public)"
+                            "Pipeline timing: via=fast-path sttMs=\(sttMs, privacy: .public) perceiveMs=0 planningWithLookMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public) hud=\(fastMatch.hudSummary, privacy: .public)"
                         )
                         hud.showStatus(fastMatch.hudSummary, durationSeconds: Self.defaultHUDDurationSeconds)
                         return .fastPathExecuted(fastMatch)
@@ -948,7 +992,9 @@ public final class SilentCommandPipeline {
                 }
                 if needsElements {
                     // An element ID is meaningful only in the map for this replay.
+                    let scanStart = ContinuousClock.now
                     let snapshot = await perceptionProvider(display)
+                    TurnLatency.current?.record("perceptionMs", since: scanStart)
                     guard current else { return .cancelled }
                     if let reason = snapshot.perceptionError { throw ActionExecutionError.safeModeActive(reason) }
                     guard displayProvider() == display, activeBundleProvider() == activeBundleID,
@@ -1015,7 +1061,9 @@ public final class SilentCommandPipeline {
         _ match: RecipeMatch, transcript: String, turnID: UUID, sttMs: Int, sttMode: String,
         turnStart: ContinuousClock.Instant
     ) async -> SilentCommandResult {
+        let verifyStart = ContinuousClock.now
         let verification = await actionExecutor.verifyExpectations(match.expectations)
+        TurnLatency.current?.record("perceptionMs", since: verifyStart)
         guard !Task.isCancelled, turnID == activeTurnID else { return .cancelled }
         if let reason = verification.perceptionError {
             enterSafeMode(reason: reason)
@@ -1032,7 +1080,7 @@ public final class SilentCommandPipeline {
         if let url = recipePersistenceURL { try? RecipeCacheStore.save(recipeCache, to: url) }
         let totalMs = Self.elapsedMilliseconds(since: turnStart)
         AeroLogger.trigger.info(
-            "Pipeline timing: via=recipe sttMs=\(sttMs, privacy: .public) perceiveMs=0 llmMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
+            "Pipeline timing: via=recipe sttMs=\(sttMs, privacy: .public) perceiveMs=0 planningWithLookMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
         )
         hud.showStatus(match.hudSummary, durationSeconds: Self.defaultHUDDurationSeconds)
         return .recipeExecuted(match)
@@ -1058,12 +1106,15 @@ public final class SilentCommandPipeline {
                 let stageStart = ContinuousClock.now
                 defer {
                     if !Task.isCancelled {
+                        TurnLatency.current?.log()
                         self?.slowBrainTask = nil
                         self?.notifyActivityChanged()
                     }
                 }
                 do {
+                    let firstScan = ContinuousClock.now
                     let perception = await perceptionFn(display)
+                    TurnLatency.current?.record("perceptionMs", since: firstScan)
                     try Task.checkCancellation()
                     if let reason = perception.perceptionError {
                         throw ActionExecutionError.safeModeActive(reason)
@@ -1080,7 +1131,9 @@ public final class SilentCommandPipeline {
                         return
                     }
 
+                    let secondScan = ContinuousClock.now
                     let fresh = await perceptionFn(display)
+                    TurnLatency.current?.record("perceptionMs", since: secondScan)
                     try Task.checkCancellation()
                     guard let pipeline = self, pipeline.activeTurnID == turnID else { return }
                     if let reason = fresh.perceptionError {
@@ -1166,6 +1219,7 @@ public final class SilentCommandPipeline {
 
             let perceiveStart = ContinuousClock.now
             let perception = await perceptionProvider(display)
+            TurnLatency.current?.record("perceptionMs", since: perceiveStart)
             let perceiveMs = Self.elapsedMilliseconds(since: perceiveStart)
             guard current else { return .cancelled }
             if let perceptionError = perception.perceptionError {
@@ -1185,6 +1239,8 @@ public final class SilentCommandPipeline {
                 usedVisionLook = true
                 let jpegData: Data?
                 do {
+                    let lookStart = ContinuousClock.now
+                    defer { TurnLatency.current?.record("perceptionMs", since: lookStart) }
                     jpegData = try await visionLookProvider(lookROI, display)
                 } catch ScreenCaptureError.blackOrTransparentFrame {
                     guard current else { return .cancelled }
@@ -1214,7 +1270,7 @@ public final class SilentCommandPipeline {
             guard !actions.isEmpty else {
                 let totalMs = Self.elapsedMilliseconds(since: turnStart)
                 AeroLogger.trigger.info(
-                    "Pipeline timing: via=llm_empty sttMs=\(sttMs, privacy: .public) perceiveMs=\(perceiveMs, privacy: .public) llmMs=\(llmMs, privacy: .public) totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
+                    "Pipeline timing: via=llm_empty sttMs=\(sttMs, privacy: .public) perceiveMs=\(perceiveMs, privacy: .public) planningWithLookMs=\(llmMs, privacy: .public) totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
                 )
                 stateMachine.resetToIdle()
                 hud.showStatus("无可执行动作", durationSeconds: Self.defaultHUDDurationSeconds)
@@ -1229,7 +1285,7 @@ public final class SilentCommandPipeline {
             case let .completed(executedCount, _):
                 let totalMs = Self.elapsedMilliseconds(since: turnStart)
                 AeroLogger.trigger.info(
-                    "Pipeline timing: via=llm sttMs=\(sttMs, privacy: .public) perceiveMs=\(perceiveMs, privacy: .public) llmMs=\(llmMs, privacy: .public) totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public) vision=\(usedVisionLook, privacy: .public)"
+                    "Pipeline timing: via=llm sttMs=\(sttMs, privacy: .public) perceiveMs=\(perceiveMs, privacy: .public) planningWithLookMs=\(llmMs, privacy: .public) totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public) vision=\(usedVisionLook, privacy: .public)"
                 )
                 hud.showStatus(Self.summaryHUD(for: actions), durationSeconds: Self.defaultHUDDurationSeconds)
                 return .llmExecuted(actionCount: executedCount, usedVisionLook: usedVisionLook)
