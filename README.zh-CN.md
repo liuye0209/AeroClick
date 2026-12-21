@@ -106,6 +106,59 @@ swift build
 
 用户配置文件位于 `~/.config/aeroclick/config.json`（首次启动自动生成默认模板）。
 
+### 默认模型说明与公开 Gemini API Key 覆盖方式
+
+当前开源快照在 `AppConfig.default`（`Sources/AeroClick/Core/AppConfig.swift`）中保留了开发测试阶段绑定的模型名：
+- **动作规划（Planner / LLM）**：`providers.gemini.model` 默认为 `gemini-helium`。若未显式设置 `providers.gemini.fallbackModels`（为 `null`），`GeminiProvider` 还会回退到内部测试模型名（`gemini-3.8-flash`、`gemini-4-hydrogen`）。
+- **云端语音转写（Cloud STT）**：`voice.sttModel` 默认为 `gemini-transcribe-1`（可选字段 `voice.sttLiveModel` 默认为 `gemini-transcribe-live-1`，仅在 `voice.enableLiveSTT` 设为 `true` 时生效，默认关闭）。
+
+本快照中**没有**用于覆盖模型 ID 的环境变量，所有模型 ID 均从 `~/.config/aeroclick/config.json` 读取。API Key 的解析严格按以下优先级生效：
+1. `~/.config/aeroclick/secrets.json`（必须为 `chmod 600`，除非 `preferSecretsFile` 设为 `false`，否则优先读取 `GEMINI_API_KEY`）
+2. macOS 钥匙串（`com.local.aeroclick`）
+3. `config.json` 中的直接配置项（`providers.gemini.apiKey` / `voice.sttAPIKey`，支持明文或 `"$ENV_VAR"` / `"${ENV_VAR}"` 引用）
+4. `providers.gemini.apiKeyEnv` / `voice.sttAPIKeyEnv` 指定的进程环境变量（默认均为 `GEMINI_API_KEY`；注意从访达直接启动 GUI `.app` 不会继承 `~/.zshrc` 中的环境变量）
+
+使用标准公开 Gemini API Key 运行时，请将以下最小配置写入（或对应修改）`~/.config/aeroclick/config.json`，同时覆盖 `providers.gemini.model`、`providers.gemini.fallbackModels`（显式填公开 `gemini-*` 模型或 `[]`，避免重试时回退到测试模型名）与 `voice.sttModel`：
+
+```json
+{
+  "activeProvider": "gemini",
+  "interactionMode": "execute",
+  "providers": {
+    "gemini": {
+      "apiKeyEnv": "GEMINI_API_KEY",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-2.5-flash",
+      "fallbackModels": ["gemini-2.5-flash-lite"]
+    },
+    "openAICompatible": { "apiKeyEnv": "DEEPSEEK_API_KEY", "baseURL": "https://api.deepseek.com/v1", "model": "deepseek-chat" },
+    "claude": { "apiKeyEnv": "ANTHROPIC_API_KEY", "baseURL": "https://api.anthropic.com/v1", "model": "claude-sonnet-4-20250514" },
+    "cliBridge": { "arguments": ["gemini", "-p"], "executablePath": "/usr/bin/env", "timeoutSeconds": 45 }
+  },
+  "routing": { "visionProvider": "gemini" },
+  "voice": {
+    "enableLiveSTT": false,
+    "pushToTalkHotkey": "control+option+space",
+    "sttAPIKeyEnv": "GEMINI_API_KEY",
+    "sttEndpointURL": "https://generativelanguage.googleapis.com/v1beta",
+    "sttLanguage": "zh",
+    "sttLiveModel": "gemini-2.5-flash",
+    "sttModel": "gemini-2.5-flash",
+    "sttStrategy": "cloudFirst"
+  }
+}
+```
+
+随后通过 `~/.config/aeroclick/secrets.json`（推荐用于 GUI `.app` 启动）或环境变量提供公开 Gemini API Key：
+
+```bash
+mkdir -p ~/.config/aeroclick
+printf '{"GEMINI_API_KEY":"your-public-gemini-api-key"}\n' > ~/.config/aeroclick/secrets.json
+chmod 600 ~/.config/aeroclick/secrets.json
+```
+
+> **STT 协议兼容提示：** 当 `voice.sttEndpointURL` 指向 Gemini（`.../v1beta`）时，`GeminiTranscribeSTTProvider` 会向 `.../models/<sttModel>:generateContent` 发送 `audioTranscriptionConfig`。若你的公开 Gemini Key / 模型不接受该请求体，可将 `voice.sttEndpointURL` 改为任意兼容 OpenAI / Groq 的 `/audio/transcriptions` 接口（同步修改 `voice.sttModel` 与 `voice.sttAPIKeyEnv`），或将 `"sttStrategy"` 改为 `"appleNative"` 使用 macOS 端侧 Apple Speech。
+
 ## 开源协议与致谢
 
 - 本项目基于 [MIT License](LICENSE) 开源。

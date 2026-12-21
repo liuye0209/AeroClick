@@ -106,6 +106,59 @@ On first run, AeroClick guides permissions sequentially (`Microphone -> Accessib
 
 User config lives at `~/.config/aeroclick/config.json` (auto-created on first launch).
 
+### Default Models & Overriding for Public Gemini API Keys
+
+This snapshot keeps test-bound Gemini model IDs in `AppConfig.default` (`Sources/AeroClick/Core/AppConfig.swift`):
+- **Planner (LLM)**: `providers.gemini.model` defaults to `gemini-helium`. If `providers.gemini.fallbackModels` is omitted (`null`), `GeminiProvider` also falls back to internal test IDs (`gemini-3.8-flash`, `gemini-4-hydrogen`).
+- **Cloud STT**: `voice.sttModel` defaults to `gemini-transcribe-1` (and optional `voice.sttLiveModel` defaults to `gemini-transcribe-live-1`, only used when `voice.enableLiveSTT` is `true`, which defaults to `false`).
+
+Model IDs are configured **only** in `~/.config/aeroclick/config.json` (there are no model-override environment variables in this snapshot). API keys are resolved in strict priority order:
+1. `~/.config/aeroclick/secrets.json` (`chmod 600`, checked first for `GEMINI_API_KEY` unless `preferSecretsFile` is `false`)
+2. macOS Keychain (`com.local.aeroclick`)
+3. Direct `config.json` value (`providers.gemini.apiKey` / `voice.sttAPIKey`, supporting a literal key or `"$ENV_VAR"` / `"${ENV_VAR}"`)
+4. Process environment variable named by `providers.gemini.apiKeyEnv` / `voice.sttAPIKeyEnv` (both default to `GEMINI_API_KEY`; note that launching `.app` from Finder does not inherit `~/.zshrc`)
+
+When running with a standard public Gemini API key, write or update `~/.config/aeroclick/config.json` to override `providers.gemini.model`, `providers.gemini.fallbackModels` (set public `gemini-*` IDs or `[]` so retries do not fall back to test IDs), and `voice.sttModel`:
+
+```json
+{
+  "activeProvider": "gemini",
+  "interactionMode": "execute",
+  "providers": {
+    "gemini": {
+      "apiKeyEnv": "GEMINI_API_KEY",
+      "baseURL": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-2.5-flash",
+      "fallbackModels": ["gemini-2.5-flash-lite"]
+    },
+    "openAICompatible": { "apiKeyEnv": "DEEPSEEK_API_KEY", "baseURL": "https://api.deepseek.com/v1", "model": "deepseek-chat" },
+    "claude": { "apiKeyEnv": "ANTHROPIC_API_KEY", "baseURL": "https://api.anthropic.com/v1", "model": "claude-sonnet-4-20250514" },
+    "cliBridge": { "arguments": ["gemini", "-p"], "executablePath": "/usr/bin/env", "timeoutSeconds": 45 }
+  },
+  "routing": { "visionProvider": "gemini" },
+  "voice": {
+    "enableLiveSTT": false,
+    "pushToTalkHotkey": "control+option+space",
+    "sttAPIKeyEnv": "GEMINI_API_KEY",
+    "sttEndpointURL": "https://generativelanguage.googleapis.com/v1beta",
+    "sttLanguage": "zh",
+    "sttLiveModel": "gemini-2.5-flash",
+    "sttModel": "gemini-2.5-flash",
+    "sttStrategy": "cloudFirst"
+  }
+}
+```
+
+Then provide your key via `~/.config/aeroclick/secrets.json` (recommended for GUI `.app` launches) or the environment:
+
+```bash
+mkdir -p ~/.config/aeroclick
+printf '{"GEMINI_API_KEY":"your-public-gemini-api-key"}\n' > ~/.config/aeroclick/secrets.json
+chmod 600 ~/.config/aeroclick/secrets.json
+```
+
+> **STT compatibility note:** When `voice.sttEndpointURL` points to Gemini (`.../v1beta`), `GeminiTranscribeSTTProvider` sends `audioTranscriptionConfig` to `.../models/<sttModel>:generateContent`. If your public Gemini key/model rejects that payload, you can point `voice.sttEndpointURL` to an OpenAI/Groq-compatible `/audio/transcriptions` endpoint (updating `voice.sttModel` and `voice.sttAPIKeyEnv`), or set `"sttStrategy": "appleNative"` to use on-device Apple Speech instead.
+
 ## License & Notices
 
 - Licensed under the [MIT License](LICENSE).
