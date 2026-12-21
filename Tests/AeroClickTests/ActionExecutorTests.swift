@@ -164,7 +164,7 @@ struct ActionExecutorTests {
 
         let actions: [AssistantAction] = [
             .point(NormalizedPoint(x: 300, y: 300)),
-            .hotkey(key: "q", modifiers: [.command]),
+            .typeText("hello\n"),
             .click(at: NormalizedPoint(x: 600, y: 600)),
         ]
 
@@ -193,7 +193,7 @@ struct ActionExecutorTests {
             )
             #expect(stateMachine.phase == .idle)
             #expect(driver.events == [
-                .hotkey("q", [.command]),
+                .typeText("hello\n"),
                 .click(CGPoint(x: 864, y: 540), .left),
             ])
             if case let .completed(resumedExecuted, _) = resumed {
@@ -202,7 +202,7 @@ struct ActionExecutorTests {
                 Issue.record("Expected confirmed execution to complete")
             }
         } else {
-            Issue.record("Expected .awaitingConfirmation for Cmd+Q, got \(outcome)")
+            Issue.record("Expected .awaitingConfirmation for newline, got \(outcome)")
         }
     }
 
@@ -376,7 +376,24 @@ struct ActionExecutorTests {
         #expect(values == Array(repeating: CGEventInputDriver.eventMarker, count: 12))
     }
 
-    @Test(arguments: ["发送", "允许", "Send", "Allow"])
+    @MainActor @Test func routineActionsAndFiveRiskGroups() {
+        for action: AssistantAction in [.hotkey(key: "q", modifiers: [.command], highRisk: true),
+                .hotkey(key: "w", modifiers: [.command]), .openApp(nameOrBundleId: "Figma"),
+                .openURL(url: "https://example.org"), .typeText("hello", highRisk: true)] {
+            #expect(ActionExecutor.confirmationReason(for: action, missingFrameHash: true) == nil)
+        }
+        #expect(ActionExecutor.userMouseInterruptThresholdPoints == 120)
+        #expect(ActionExecutor.confirmationReason(for: .typeText("pwd"), fallbackBundle: "com.apple.Terminal") != nil)
+        #expect(ActionExecutor.highRiskReason(for: .typeText("a\nb")) != nil)
+        for phrase in ["删除", "提交", "继续", "关闭", "OK", "Remove", "Cancel"] {
+            #expect(!ExecutionSafetyPolicy.isHighRiskButtonLabel(phrase))
+        }
+        for command in ["关闭计算器", "关掉微信", "退出浏览器", "quit Safari", "close Calculator"] {
+            #expect(LocalFastPath.match(command) != nil)
+        }
+    }
+
+    @Test(arguments: ["发送", "允许", "Send", "Allow", "购买", "转账", "下单", "永久删除", "清空废纸篓", "重置", "格式化"])
     @MainActor
     func sensitiveButtonNeedsConfirmation(label: String) {
         let element = SoMElement(id: 7, kind: .btn, label: label, source: .ax,

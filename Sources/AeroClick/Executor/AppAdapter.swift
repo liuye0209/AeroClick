@@ -512,6 +512,7 @@ public enum AppAdapter: Sendable {
         }
 
         // Browser search
+        guard !LocalFastPath.scopedSearch(trimmed), trimmed != "搜一下" else { return nil }
         let searchMarkers = ["搜索", "搜一下", "搜", "search "]
         for marker in searchMarkers {
             if let range = lower.range(of: marker) {
@@ -521,7 +522,7 @@ public enum AppAdapter: Sendable {
                 if !query.isEmpty {
                     return AppAdapterMatch(
                         command: .browserSearch(browser: browser, query: query),
-                        hudSummary: "✓ \(browser.macOSApplicationName) 已搜索 \(query)"
+                        hudSummary: "✓ \(browser.macOSApplicationName) 已搜索"
                     )
                 }
             }

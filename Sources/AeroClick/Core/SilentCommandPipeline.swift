@@ -138,6 +138,48 @@ private final class LiveAudioPump: Sendable {
     }
 }
 
+@MainActor
+final class LiveCircuit {
+    private enum State {
+        case closed(failures: Int)
+        case open(until: ContinuousClock.Instant)
+        case halfOpen
+    }
+
+    private var state = State.closed(failures: 0)
+    private let now: () -> ContinuousClock.Instant
+
+    init(now: @escaping () -> ContinuousClock.Instant = { .now }) {
+        self.now = now
+    }
+
+    func acquire() -> Bool {
+        switch state {
+        case .closed: return true
+        case .halfOpen: return false
+        case .open(let until):
+            guard now() >= until else { return false }
+            state = .halfOpen
+            return true
+        }
+    }
+
+    func fail() {
+        switch state {
+        case .closed(0): state = .closed(failures: 1)
+        case .closed, .halfOpen: state = .open(until: now() + .seconds(60))
+        case .open: break
+        }
+    }
+
+    func succeed() { state = .closed(failures: 0) }
+
+    func cancel() {
+        // An interrupted probe gives the next turn its slot back.
+        if case .halfOpen = state { state = .open(until: now()) }
+    }
+}
+
 /// End-to-end silent voice direct-control pipeline:
 /// Push-to-Talk listen -> Live/Batch STT -> local routing -> on-demand SoM + Pure-Action LLM ->
 /// `ActionExecutor` silent execution -> 1.5s minimal top HUD flash.
@@ -148,9 +190,12 @@ public final class SilentCommandPipeline {
     public static let defaultTapMaxRecordingDuration: Duration = .seconds(30)
     public static let defaultNoSpeechTimeoutSeconds: Double = 6.0
 
+    private var wechatRunning = false
+    var wechatUI: any WeChatUI = WeChatAX()
+    private let searchEngine: String
     private let recorder: any VoiceRecorder
     private let sttProvider: any STTProvider
-    private var liveFailures = 0
+    private let liveCircuit = LiveCircuit()
     private(set) var latency = TurnLatency()
     // A cancelled provider can ignore cancellation until long after the next press.
     private weak var executingTrace: TurnLatency?
@@ -170,7 +215,7 @@ public final class SilentCommandPipeline {
         case STTError.invalidEndpoint: reason = "invalidEndpoint"
         default: reason = "transportFailure"
         }
-        if reason != "cancelled" { liveFailures += 1 }
+        if reason == "cancelled" { liveCircuit.cancel() } else { liveCircuit.fail() }
         latency.setIfAbsent("liveFailureStage", "handshake")
         latency.setIfAbsent("liveFallbackReason", reason)
     }
@@ -229,16 +274,20 @@ public final class SilentCommandPipeline {
     public var onSafeModeChanged: (@MainActor (AeroErrorCode?) -> Void)?
     public var onActivityChanged: (@MainActor (TriggerPipelineActivity) -> Void)?
     public private(set) var lastAdapterMetric: AdapterExecutionMetric?
+    private var continuousRound = 0
+    var isContinuousMode: Bool { continuousRound > 0 }
     private let triggerMode: VoiceTriggerMode
     private let tapMaxRecordingDuration: Duration?
     private let tapTimerSleep: @Sendable (Duration) async throws -> Void
     private let noSpeechTimeoutSeconds: Double
     private let noSpeechTimerSleep: @Sendable (Duration) async throws -> Void
+    private let silenceEndpointMs: Int
     private var endpoint: RecordingEndpoint?
     private var tapMaxDurationTask: Task<Void, Never>?
     private var isRecording = false {
         didSet {
             if !isRecording {
+                endpoint?.recordEnd(in: latency)
                 endpoint?.cancel()
                 endpoint = nil
                 cancelTapMaxDurationTimer()
@@ -278,6 +327,7 @@ public final class SilentCommandPipeline {
             }
             guard let self, !Task.isCancelled, self.isRecording, self.activeTurnID == turnID else { return }
             self.tapMaxDurationTask = nil
+            self.latency.set("recordingEndReason", "maxDuration")
             self.endListeningAndExecute()
         }
     }
@@ -291,7 +341,12 @@ public final class SilentCommandPipeline {
     private var slowBrainTask: Task<Void, Never>?
     private var activeLiveAudioPump: LiveAudioPump?
     private weak var currentLoop: MultiStepExecutionCoordinator?
-    private var pendingConfirmation: PendingConfirmation?
+    private var pendingConfirmation: PendingConfirmation? {
+        didSet {
+            oldValue?.trace?.endConfirmation()
+            pendingConfirmation?.trace?.beginConfirmation()
+        }
+    }
     private var lastFastPathScroll: ScrollMemory?
     private let nowProvider: @Sendable () -> Date
     private var lastReportedActivity: TriggerPipelineActivity = .idle
@@ -303,13 +358,26 @@ public final class SilentCommandPipeline {
         if isRecording || stateMachine.phase == .listening {
             return .listening
         }
-        if isExecutingForegroundTurn || stateMachine.isBusy || activeExecutionTask != nil || slowBrainTask != nil {
+        if wechatRunning || isExecutingForegroundTurn || stateMachine.isBusy || activeExecutionTask != nil || slowBrainTask != nil {
             return .busy
         }
         return .idle
     }
 
     private func notifyActivityChanged() {
+        // Keep the settle delay busy so Esc and emergency stop cancel it like any other turn.
+        if currentTriggerActivity == .idle, isContinuousMode {
+            if latency.succeeded, continuousRound < 8, !Task.isCancelled, stateMachine.safeModeReason == nil {
+                activeExecutionTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(450))
+                    guard !Task.isCancelled, let self, self.isContinuousMode else { return }
+                    self.activeExecutionTask = nil
+                    self.beginListening(round: self.continuousRound + 1)
+                }
+            } else {
+                continuousRound = 0
+            }
+        }
         let next = currentTriggerActivity
         guard next != lastReportedActivity else { return }
         lastReportedActivity = next
@@ -323,7 +391,9 @@ public final class SilentCommandPipeline {
         aiProvider: any PureActionLLMProvider,
         actionExecutor: ActionExecutor,
         hud: any SilentHUDFeedback,
+        searchEngine: String = "google",
         triggerMode: VoiceTriggerMode = .tapToTalk,
+        silenceEndpointMs: Int = 800,
         safetyMode: ExecutionSafetyMode = .execute,
         recipeCache: RecipeCache = .withBuiltInRecipes,
         recipePersistenceURL: URL? = nil,
@@ -345,12 +415,14 @@ public final class SilentCommandPipeline {
         noSpeechTimeoutSeconds: Double = SilentCommandPipeline.defaultNoSpeechTimeoutSeconds,
         noSpeechTimerSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
+        self.searchEngine = searchEngine
         self.recorder = recorder
         self.sttProvider = sttProvider
         self.liveSTTProvider = liveSTTProvider
         self.aiProvider = aiProvider
         self.actionExecutor = actionExecutor
         self.triggerMode = triggerMode
+        self.silenceEndpointMs = silenceEndpointMs
         self.tapMaxRecordingDuration = tapMaxRecordingDuration
         self.tapTimerSleep = tapTimerSleep
         self.noSpeechTimeoutSeconds = noSpeechTimeoutSeconds
@@ -378,6 +450,7 @@ public final class SilentCommandPipeline {
     }
 
     public func enterSafeMode(reason: AeroErrorCode) {
+        if isContinuousMode { cancelListeningWithoutExecution() }
         stateMachine.enterSafeMode(reason: reason)
         stopAutomation(outcome: "safeMode")
         AeroLogger.perception.error("Entered Safe Mode: \(reason.rawValue, privacy: .public)")
@@ -385,7 +458,13 @@ public final class SilentCommandPipeline {
     }
 
     private func cancelExecutionTasks(outcome: String = "cancelled") {
+        continuousRound = 0
+        liveCircuit.cancel()
         activeTurnID = UUID()
+        if let loop = currentLoop {
+            executingTrace?.set("planningRounds", String(loop.plans))
+            executingTrace?.set("executedSteps", String(loop.count))
+        }
         executingTrace?.finish(outcome)
         executingTrace = nil
         pendingConfirmation?.trace?.finish(outcome)
@@ -459,7 +538,13 @@ public final class SilentCommandPipeline {
                 return
             }
             beginListening()
+        case .enableContinuous:
+            guard triggerMode == .tapToTalk, isRecording, stateMachine.safeModeReason == nil else { return }
+            continuousRound = 1
+            hud.showStatus("🎙️ 连说中", durationSeconds: nil)
         case .endListening:
+            if isContinuousMode && !isRecording { _ = handleEscapeKey(); return }
+            continuousRound = 0
             endListeningAndExecute()
         case .cancelHold:
             cancelListeningWithoutExecution()
@@ -471,10 +556,13 @@ public final class SilentCommandPipeline {
     }
 
     /// Triggered on Push-to-Talk press.
-    public func beginListening() {
+    public func beginListening() { beginListening(round: 0) }
+
+    private func beginListening(round: Int) {
         guard !isRecording else { return }
 
         cancelExecutionTasks()
+        continuousRound = round
         stateMachine.resetToIdle()
 
         latency = TurnLatency()
@@ -493,16 +581,16 @@ public final class SilentCommandPipeline {
         onBeginListeningPrewarm?()
 
         let livePump: LiveAudioPump?
-        if let liveProvider = liveSTTProvider, liveFailures < 2 {
+        if let liveProvider = liveSTTProvider, liveCircuit.acquire() {
             let pump = TurnLatency.$current.withValue(latency) {
                 LiveAudioPump(provider: liveProvider, maxPCMBytes: recorder.maxPCMBytes)
             }
             livePump = pump
         } else {
             livePump = nil
-            if liveFailures >= 2 {
+            if liveSTTProvider != nil {
                 latency.set("liveFallbackReason", "circuitOpen")
-                AeroLogger.audio.warning("Live STT bypassed after two failures: circuitOpen")
+                AeroLogger.audio.warning("Live STT bypassed: circuitOpen")
             }
         }
 
@@ -511,10 +599,12 @@ public final class SilentCommandPipeline {
             mode: triggerMode,
             maxBytes: recorder.maxPCMBytes,
             noSpeechTimeoutSeconds: noSpeechTimeoutSeconds,
+            silenceMs: silenceEndpointMs,
             noSpeechSleep: noSpeechTimerSleep,
             enableMaxDurationTimer: triggerMode != .tapToTalk
         ) { [weak self] reason in
             guard let self, self.activeTurnID == turn else { return }
+            self.latency.set("recordingEndReason", String(describing: reason))
             switch reason {
             case .noSpeechTimeout:
                 self.handleNoSpeechTimeout(turnID: turn)
@@ -539,7 +629,7 @@ public final class SilentCommandPipeline {
             stateMachine.resetToIdle()
             try? stateMachine.transition(to: .listening)
             notifyActivityChanged()
-            hud.showStatus("🎙️ 聆听中", durationSeconds: nil)
+            hud.showStatus(isContinuousMode ? "🎙️ 连说中" : "🎙️ 聆听中", durationSeconds: nil)
         } catch {
             recorder.setPCMChunkHandler(nil)
             livePump?.cancel()
@@ -574,6 +664,7 @@ public final class SilentCommandPipeline {
     /// Cancels an active voice capture silently when Right Option turns into a combo shortcut (`dirty`).
     public func cancelListeningWithoutExecution() {
         guard isRecording else { return }
+        latency.setIfAbsent("recordingEndReason", "cancelled")
         isRecording = false
         recorder.setPCMChunkHandler(nil)
         activeLiveAudioPump?.cancel()
@@ -597,8 +688,9 @@ public final class SilentCommandPipeline {
         latency.record("audioStopMs", since: start)
         latency.finish("noSpeechTimeout")
         stateMachine.resetToIdle()
+        if isContinuousMode { hud.clear() }
+        else { hud.showStatus("未检测到语音，已取消", durationSeconds: Self.defaultHUDDurationSeconds) }
         notifyActivityChanged()
-        hud.showStatus("未检测到语音，已取消", durationSeconds: Self.defaultHUDDurationSeconds)
     }
 
     /// Triggered on Push-to-Talk release. Immediately stops capture, frees PCM buffers,
@@ -606,6 +698,7 @@ public final class SilentCommandPipeline {
     @discardableResult
     public func endListeningAndExecute() -> Task<Void, Never>? {
         guard isRecording else { return nil }
+        latency.setIfAbsent("recordingEndReason", "manualStop")
         isRecording = false
 
         let turnStart = ContinuousClock.now
@@ -783,6 +876,7 @@ public final class SilentCommandPipeline {
         return await TurnLatency.$current.withValue(pending.trace) {
             let result = await confirm(pending)
             pending.trace?.finish(result)
+            notifyActivityChanged()
             return result
         }
     }
@@ -799,7 +893,6 @@ public final class SilentCommandPipeline {
             if current {
                 isExecutingForegroundTurn = false
                 activeExecutionTask = nil
-                notifyActivityChanged()
             }
         }
 
@@ -924,13 +1017,14 @@ public final class SilentCommandPipeline {
     public func handleEscapeKey() -> Bool {
         let wasConfirming = (stateMachine.phase == .confirming || pendingConfirmation != nil)
         let hadSlowBrain = (slowBrainTask != nil)
-        let hadActiveWork = isRecording || isExecutingForegroundTurn || stateMachine.isBusy || activeExecutionTask != nil || hadSlowBrain
+        let hadActiveWork = wechatRunning || isRecording || isExecutingForegroundTurn || stateMachine.isBusy || activeExecutionTask != nil || hadSlowBrain
 
         guard wasConfirming || hadActiveWork else {
             return false
         }
 
         if isRecording {
+            latency.set("recordingEndReason", "escapeCancelled")
             isRecording = false
             recorder.setPCMChunkHandler(nil)
             discardRecording()
@@ -966,6 +1060,50 @@ public final class SilentCommandPipeline {
         }
     }
 
+    private func runWeChat(_ draft: WeChatDraft, display: DisplayBounds, turnID: UUID) async -> SilentCommandResult {
+        guard !wechatRunning else { return .failed("blocked:busy") }
+        wechatRunning = true
+        defer { wechatRunning = false }
+        AeroLogger.trigger.info("route=wechatRecipe")
+        let check: TurnCheck = { [weak self] in
+            guard let self, !Task.isCancelled, self.activeTurnID == turnID else { throw CancellationError() }
+            guard self.stateMachine.safetyMode == .execute, self.stateMachine.safeModeReason == nil else {
+                throw WeChatBlock.unsafeMode
+            }
+        }
+        do {
+            try check()
+            guard !draft.message.isEmpty, draft.contact.count <= 64,
+                  draft.contact.rangeOfCharacter(from: .controlCharacters) == nil else { throw WeChatBlock.invalidDraft }
+            if stateMachine.phase == .listening { try stateMachine.transition(to: .thinking) }
+            guard case .completed = try await executeBatch([.openApp(nameOrBundleId: "微信")], on: display)
+            else { throw WeChatBlock.activation }
+            let steps: [(Int, WeChatStep)] = [
+                (350, .find), (150, .search(draft.contact)), (400, .enter(draft.contact)),
+                (300, .draft(draft.contact, draft.message))
+            ]
+            for (delay, step) in steps {
+                try check()
+                try await Task.sleep(for: .milliseconds(delay))
+                try check()
+                try await wechatUI.perform(step, check: check)
+            }
+            try check()
+            stateMachine.resetToIdle()
+            let summary = "已填入微信，请核对（未发送）"
+            hud.showStatus(summary, durationSeconds: Self.defaultHUDDurationSeconds)
+            return .recipeExecuted(RecipeMatch(key: RecipeKey(bundleIdentifier: WeChatAX.bundle, intent: "wechatRecipe"),
+                                               steps: [], hudSummary: summary))
+        } catch {
+            guard !Task.isCancelled, activeTurnID == turnID, !(error is CancellationError) else { return .cancelled }
+            let reason = (error as? WeChatBlock) ?? .activation
+            stateMachine.resetToIdle()
+            AeroLogger.trigger.info("route=wechatRecipe blocked=\(reason.rawValue, privacy: .public)")
+            hud.showStatus("微信操作已阻止，未发送", durationSeconds: Self.failureHUDDurationSeconds)
+            return .failed("blocked:" + reason.rawValue)
+        }
+    }
+
     private func executeTranscriptInternal(
         _ rawTranscript: String,
         sttMs: Int,
@@ -985,12 +1123,36 @@ public final class SilentCommandPipeline {
             return .emptyTranscript
         }
 
-        hud.showStatus(transcript, durationSeconds: Self.defaultHUDDurationSeconds)
-        if sttMode == "live" { liveFailures = 0 }
+        if sttMode == "live" { liveCircuit.succeed() }
         let display = displayProvider()
         let activeBundleID = activeBundleProvider()
 
+        if let draft = WeChatDraft.parse(transcript) {
+            return await runWeChat(draft, display: display, turnID: turnID)
+        }
+        let local = LocalCommandRouter.match(transcript, activeBundleIdentifier: activeBundleID,
+                                             lastScroll: lastFastPathScroll, now: nowProvider(), searchEngine: searchEngine,
+                                             isApplication: { actionExecutor.canResolveApp(nameOrBundleId: $0) })
+        if let search = local, search.searchURL != nil {
+            AeroLogger.trigger.info("route=browserSearch")
+            defer { stateMachine.resetToIdle() }
+            do {
+                try actionExecutor.openSearch(search, state: stateMachine)
+                hud.showStatus(search.hudSummary, durationSeconds: Self.defaultHUDDurationSeconds)
+                return .fastPathExecuted(search)
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                let reason = stateMachine.safeModeReason != nil || stateMachine.safetyMode != .execute
+                    ? "unsafeMode" : "openFailed"
+                AeroLogger.trigger.info("route=browserSearch blocked=\(reason, privacy: .public)")
+                hud.showStatus("未打开搜索", durationSeconds: Self.failureHUDDurationSeconds)
+                return .failed("blocked:" + reason)
+            }
+        }
+        hud.showStatus(transcript, durationSeconds: Self.defaultHUDDurationSeconds)
         let progress = ExecutionProgress()
+        progress.fallbackBundle = activeBundleID
         // Stage 1: 0-Token Lightweight AppAdapter (native NSWorkspace fast-path or bounded osascript/shortcuts)
         if let adapterMatch = AppAdapter.match(transcript: transcript, activeBundleIdentifier: activeBundleID) {
             let adapterName = adapterMatch.command.adapterName
@@ -1048,12 +1210,8 @@ public final class SilentCommandPipeline {
         }
 
         // Stage 1.5: 0-Token Local Command Router (zero perception, zero screen capture, zero LLM)
-        if let fastMatch = LocalCommandRouter.match(
-            transcript,
-            activeBundleIdentifier: activeBundleID,
-            lastScroll: lastFastPathScroll,
-            now: nowProvider()
-        ) {
+        if let fastMatch = local {
+            if case .openApp = fastMatch.action { AeroLogger.trigger.info("route=appFastPath") }
             if fastMatch.isStopCommand {
                 let totalMs = Self.elapsedMilliseconds(since: turnStart)
                 AeroLogger.trigger.info(
@@ -1075,7 +1233,7 @@ public final class SilentCommandPipeline {
                !actionExecutor.canResolveApp(nameOrBundleId: target)
             {
                 AeroLogger.trigger.info(
-                    "Fast-path fallback: fastPathMiss=app_not_found target=\(target, privacy: .public) phase=precheck"
+                    "Fast-path fallback: fastPathMiss=app_not_found phase=precheck"
                 )
                 shouldAttemptFastPath = false
             }
@@ -1086,10 +1244,7 @@ public final class SilentCommandPipeline {
                     if stateMachine.phase == .listening {
                         try stateMachine.transition(to: .thinking)
                     }
-                    let interrupt = fastMatch.action == .hotkey(key: "c", modifiers: [.control])
-                    let action = interrupt ? AssistantAction.hotkey(key: "c", modifiers: [.control], highRisk: true)
-                                           : fastMatch.action
-                    let outcome = try await executeBatch([action], on: display)
+                    let outcome = try await executeBatch([fastMatch.action], on: display, progress: progress)
                     guard current else { return .cancelled }
                     switch outcome {
                     case .completed:
@@ -1103,7 +1258,7 @@ public final class SilentCommandPipeline {
                         }
                         let totalMs = Self.elapsedMilliseconds(since: turnStart)
                         AeroLogger.trigger.info(
-                            "Pipeline timing: via=fast-path sttMs=\(sttMs, privacy: .public) perceiveMs=0 planningWithLookMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public) hud=\(fastMatch.hudSummary, privacy: .public)"
+                            "Pipeline timing: via=fast-path sttMs=\(sttMs, privacy: .public) perceiveMs=0 planningWithLookMs=0 totalMs=\(totalMs, privacy: .public) sttMode=\(sttMode, privacy: .public)"
                         )
                         hud.showStatus(fastMatch.hudSummary, durationSeconds: Self.defaultHUDDurationSeconds)
                         return .fastPathExecuted(fastMatch)
@@ -1117,11 +1272,11 @@ public final class SilentCommandPipeline {
                         hud.showStatus("⏸ 检测到鼠标移动，已暂停", durationSeconds: Self.defaultHUDDurationSeconds)
                         return .cancelled
                     }
-                } catch let ActionExecutionError.appLaunchFailed(failedTarget) {
+                } catch ActionExecutionError.appLaunchFailed {
                     guard current else { return .cancelled }
                     stateMachine.resetToIdle()
                     AeroLogger.trigger.info(
-                        "Fast-path fallback: fastPathMiss=app_not_found target=\(failedTarget, privacy: .public) phase=launch_failed elapsedMs=\(Self.elapsedMilliseconds(since: stageStart), privacy: .public)"
+                        "Fast-path fallback: fastPathMiss=app_not_found phase=launch_failed elapsedMs=\(Self.elapsedMilliseconds(since: stageStart), privacy: .public)"
                     )
                 } catch let ActionExecutionError.safeModeActive(reason) {
                     guard current else { return .cancelled }
@@ -1217,6 +1372,11 @@ public final class SilentCommandPipeline {
                     hud.showStatus("⏸ 检测到鼠标移动，已暂停", durationSeconds: Self.defaultHUDDurationSeconds)
                     return .cancelled
                 }
+            } catch ActionExecutionError.destructiveCommand {
+                guard current else { return .cancelled }
+                stateMachine.resetToIdle()
+                hud.showStatus("已阻止危险命令", durationSeconds: Self.failureHUDDurationSeconds)
+                return .failed("command_blocked")
             } catch let ActionExecutionError.safeModeActive(reason) {
                 guard current else { return .cancelled }
                 enterSafeMode(reason: reason)
@@ -1459,6 +1619,10 @@ public final class SilentCommandPipeline {
     private func runLoop(_ loop: MultiStepExecutionCoordinator, display: DisplayBounds, turnID: UUID) async -> SilentCommandResult {
         var current: Bool { !Task.isCancelled && activeTurnID == turnID }
         let stageStart = ContinuousClock.now
+        defer {
+            TurnLatency.current?.set("planningRounds", String(loop.plans))
+            TurnLatency.current?.set("executedSteps", String(loop.count))
+        }
         do {
             stateMachine.resetToIdle()
             try stateMachine.transition(to: .thinking)
@@ -1642,6 +1806,10 @@ public final class SilentCommandPipeline {
                     category: "safe_mode_blocked",
                     hudMessage: "⚠️ 安全模式 [\(reason.rawValue)] 已拦截"
                 )
+            case .quitUnavailable:
+                return ExecutionFailureDescriptor(category: "quit_unavailable", hudMessage: "应用未运行或无法退出")
+            case .destructiveCommand:
+                return ExecutionFailureDescriptor(category: "command_blocked", hudMessage: "已阻止危险命令")
             case let .appLaunchFailed(target):
                 let resolved = AppAliasResolver.resolve(target).displayName
                 let name = resolved.isEmpty ? target.trimmingCharacters(in: .whitespacesAndNewlines) : resolved

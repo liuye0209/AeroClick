@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import Testing
+import os
 @testable import AeroClick
 
 private actor ScriptedHTTPTransport: HTTPDataTransport {
@@ -12,12 +13,15 @@ private actor ScriptedHTTPTransport: HTTPDataTransport {
     private var steps: [Step]
     private(set) var capturedRequests: [URLRequest] = []
 
-    init(steps: [Step]) {
+    let advance: @Sendable (Int) -> Void
+    init(steps: [Step], advance: @escaping @Sendable (Int) -> Void = { _ in }) {
+        self.advance = advance
         self.steps = steps
     }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         capturedRequests.append(request)
+        advance(capturedRequests.count)
         let step = steps.isEmpty ? .response(statusCode: 200, body: "{}") : steps.removeFirst()
         switch step {
         case let .error(error):
@@ -62,7 +66,7 @@ struct GeminiUnifiedArchitectureTests {
         #expect(config.activeProvider == .gemini)
         #expect(config.routing.visionProvider == .gemini)
         #expect(config.providers.gemini.baseURL == "https://generativelanguage.googleapis.com/v1beta")
-        #expect(config.providers.gemini.model == "gemini-4-hydrogen")
+        #expect(config.providers.gemini.model == "gemini-helium")
         #expect(config.providers.gemini.apiKeyEnv == "GEMINI_API_KEY")
 
         #expect(config.voice.sttStrategy == .cloudFirst)
@@ -101,7 +105,6 @@ struct GeminiUnifiedArchitectureTests {
             model: "gemini-transcribe-1",
             apiKey: "  fake-gemini-key  ",
             language: "zh",
-            retryDelayNanoseconds: 0,
             transport: transport
         )
 
@@ -143,7 +146,6 @@ struct GeminiUnifiedArchitectureTests {
             model: "gemini-transcribe-1",
             apiKey: "fake-gemini-key",
             language: "auto",
-            retryDelayNanoseconds: 0,
             transport: transport
         )
 
@@ -160,7 +162,7 @@ struct GeminiUnifiedArchitectureTests {
         #expect(audioConfig["languageCodes"] == nil)
     }
 
-    @Test("GeminiTranscribeSTTProvider cleans noise, throws emptyTranscript/emptyAudio/missingAPIKey, and classifies retries")
+    @Test("GeminiTranscribeSTTProvider cleans noise, throws emptyTranscript/emptyAudio/missingAPIKey, without retries")
     func geminiSTTErrorsAndRetryPolicy() async throws {
         // 1. Empty audio rejected before transport
         let emptyTransport = ScriptedHTTPTransport(steps: [])
@@ -168,7 +170,6 @@ struct GeminiUnifiedArchitectureTests {
             endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
             model: "gemini-transcribe-1",
             apiKey: "fake-key",
-            retryDelayNanoseconds: 0,
             transport: emptyTransport
         )
         await #expect(throws: STTError.emptyAudio) {
@@ -181,7 +182,6 @@ struct GeminiUnifiedArchitectureTests {
             endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
             model: "gemini-transcribe-1",
             apiKey: "   ",
-            retryDelayNanoseconds: 0,
             transport: emptyTransport
         )
         await #expect(throws: STTError.missingAPIKey(envVar: "GEMINI_API_KEY")) {
@@ -197,7 +197,6 @@ struct GeminiUnifiedArchitectureTests {
             endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
             model: "gemini-transcribe-1",
             apiKey: "fake-key",
-            retryDelayNanoseconds: 0,
             transport: noiseTransport
         )
         await #expect(throws: STTError.emptyTranscript) {
@@ -205,45 +204,14 @@ struct GeminiUnifiedArchitectureTests {
         }
         #expect((await noiseTransport.capturedRequests).count == 1)
 
-        // 4. 429 retries once and succeeds on second attempt
-        let retry429Transport = ScriptedHTTPTransport(steps: [
-            .response(statusCode: 429, body: #"{"error":{"message":"rate limited"}}"#),
-            .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"打开微信"}]}}]}"#),
-        ])
-        let retry429Provider = GeminiTranscribeSTTProvider(
-            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
-            model: "gemini-transcribe-1",
-            apiKey: "fake-key",
-            retryDelayNanoseconds: 0,
-            transport: retry429Transport
-        )
-        let trace = TurnLatency()
-        let recovered = try await TurnLatency.$current.withValue(trace) {
-            try await retry429Provider.transcribe(wavData: sampleWAV)
+        for failure: ScriptedHTTPTransport.Step in [.response(statusCode: 429, body: "{}"),
+            .response(statusCode: 503, body: "{}"), .error(URLError(.timedOut))] {
+            let transport = ScriptedHTTPTransport(steps: [failure, failure])
+            let provider = GeminiTranscribeSTTProvider(endpointURL: URL(string: "https://mock.invalid")!,
+                apiKey: "mock", transport: transport)
+            await #expect(throws: STTError.self) { _ = try await provider.transcribe(wavData: sampleWAV) }
+            #expect(await transport.capturedRequests.count == 1)
         }
-        #expect(trace.summary.contains("httpStatus=429>200"))
-        #expect(trace.summary.contains("retryCount=1"))
-        #expect(trace.summary.contains("retryReason=http_429"))
-        #expect(!trace.summary.contains("rate limited"))
-        #expect(recovered.text == "打开微信")
-        #expect((await retry429Transport.capturedRequests).count == 2)
-
-        // 5. 503 retries once and fails after max retries
-        let retry503Transport = ScriptedHTTPTransport(steps: [
-            .response(statusCode: 503, body: #"{"error":"unavailable"}"#),
-            .response(statusCode: 503, body: #"{"error":"still unavailable"}"#),
-        ])
-        let retry503Provider = GeminiTranscribeSTTProvider(
-            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
-            model: "gemini-transcribe-1",
-            apiKey: "fake-key",
-            retryDelayNanoseconds: 0,
-            transport: retry503Transport
-        )
-        await #expect(throws: STTError.self) {
-            _ = try await retry503Provider.transcribe(wavData: sampleWAV)
-        }
-        #expect((await retry503Transport.capturedRequests).count == 2)
 
         // 6. 400/401/403 fail immediately (0 retries) and redact echoed Gemini key
         for status in [400, 401, 403] {
@@ -254,8 +222,7 @@ struct GeminiUnifiedArchitectureTests {
                 endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
                 model: "gemini-transcribe-1",
                 apiKey: "fake-key",
-                retryDelayNanoseconds: 0,
-                transport: authTransport
+                    transport: authTransport
             )
             do {
                 _ = try await authProvider.transcribe(wavData: sampleWAV)
@@ -268,22 +235,6 @@ struct GeminiUnifiedArchitectureTests {
             #expect((await authTransport.capturedRequests).count == 1)
         }
 
-        // 7. Non-cancelled network error retries once; cancelled error fails immediately
-        let netRetryTransport = ScriptedHTTPTransport(steps: [
-            .error(URLError(.timedOut)),
-            .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"向下滚动"}]}}]}"#),
-        ])
-        let netRetryProvider = GeminiTranscribeSTTProvider(
-            endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
-            model: "gemini-transcribe-1",
-            apiKey: "fake-key",
-            retryDelayNanoseconds: 0,
-            transport: netRetryTransport
-        )
-        let netRecovered = try await netRetryProvider.transcribe(wavData: sampleWAV)
-        #expect(netRecovered.text == "向下滚动")
-        #expect((await netRetryTransport.capturedRequests).count == 2)
-
         let cancelledTransport = ScriptedHTTPTransport(steps: [
             .error(URLError(.cancelled)),
         ])
@@ -291,7 +242,6 @@ struct GeminiUnifiedArchitectureTests {
             endpointURL: URL(string: "https://generativelanguage.googleapis.com/v1beta")!,
             model: "gemini-transcribe-1",
             apiKey: "fake-key",
-            retryDelayNanoseconds: 0,
             transport: cancelledTransport
         )
         await #expect(throws: CancellationError.self) {
@@ -322,8 +272,10 @@ struct GeminiUnifiedArchitectureTests {
             #expect(next == [.clickElement(id: 1)])
         }
         let paths = await transport.capturedRequests.map { $0.url?.path }
-        #expect(paths == ["/v1/chat/completions", "/v1beta/models/gemini-4-hydrogen:generateContent"])
-        #expect(trace.summary.contains("plannerModel=openAICompatible/deepseek-chat>gemini/gemini-4-hydrogen"))
+        #expect(paths == ["/v1/chat/completions", "/v1beta/models/gemini-helium:generateContent"])
+        #expect(trace.summary.contains("plannerModel=openAICompatible/deepseek-chat>gemini/gemini-helium"))
+        #expect(trace.summary.contains("plannerRoute=textAX/openAICompatible>vision/gemini"))
+        #expect(trace.summary.contains("turnId=" + trace.turnId))
         await #expect(throws: AIProviderError.self) {
             _ = try await router.planActions(userCommand: "查找", perception: samplePerception, optionalVisionJPEG: nil)
         }
@@ -348,6 +300,7 @@ struct GeminiUnifiedArchitectureTests {
         let store = InMemorySecretStore(["GEMINI_API_KEY": "kc-unified-gemini-key"])
         var config = AppConfig.default
         if staleRoutes {
+            config.providers.gemini.model = "gemini-4-hydrogen" // saved legacy default, no explicit fallbacks
             config.routing = try JSONDecoder().decode(RoutingConfig.self, from:
                 Data(#"{"textAXProvider":"openAICompatible","visionProvider":"openAICompatible"}"#.utf8))
         }
@@ -364,7 +317,15 @@ struct GeminiUnifiedArchitectureTests {
             transport: sttTransport,
             cloudRetryDelayNanoseconds: 0
         )
-        let sttResult = try await hybridSTT.transcribe(wavData: sampleWAV)
+        #expect(hybridSTT.makeLiveProvider() == nil)
+        let trace = TurnLatency()
+        let sttResult = try await TurnLatency.$current.withValue(trace) {
+            try await hybridSTT.transcribe(wavData: sampleWAV)
+        }
+        for field in ["secretResolveMs", "sttPreHTTPMs"] {
+            #expect(trace.summary.contains(field + "=") && !trace.summary.contains(field + "=na"))
+        }
+        #expect(trace.summary.contains("secretCacheHit=false"))
         #expect(sttResult.text == "点击搜索")
         #expect(sttResult.provider == .cloudGemini)
         let sttReq = try #require((await sttTransport.capturedRequests).first)
@@ -405,7 +366,7 @@ struct GeminiUnifiedArchitectureTests {
         let aiRequests = await aiTransport.capturedRequests
         #expect(aiRequests.count == 2)
         for req in aiRequests {
-            #expect(req.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent")
+            #expect(req.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent")
             #expect(req.value(forHTTPHeaderField: "x-goog-api-key") == "kc-unified-gemini-key")
             #expect(req.url?.query == nil)
         }
@@ -448,15 +409,15 @@ struct GeminiUnifiedArchitectureTests {
     @Test func heliumLowThinking() {
         let config = GeminiProvider.buildGenerationConfig(forModel: "gemini-helium")
         #expect((config["thinkingConfig"] as? [String: String])?["thinkingLevel"] == "LOW")
-        #expect(config["maxOutputTokens"] as? Int == 2048)
+        #expect(config["maxOutputTokens"] as? Int == 4096)
         #expect(config["temperature"] == nil)
     }
 
-    @Test("GeminiProvider enforces thinkingLevel=LOW, maxOutputTokens=2048, and forbids unsupported params for gemini-4-hydrogen and gemini-3.8-flash")
+    @Test("GeminiProvider enforces thinkingLevel=LOW, maxOutputTokens=4096, and forbids unsupported params for gemini-4-hydrogen and gemini-3.8-flash")
     func gemini4And38LowLatencyThinkingConfigGuardrails() async throws {
         let okResponse = #"{"candidates":[{"content":{"parts":[{"text":"reasoning...","thought":true},{"text":"[{\"action\":\"clickElement\",\"id\":1}]"}]}}]}"#
 
-        // 1. gemini-4-hydrogen: thinkingLevel=LOW, maxOutputTokens=2048, omit temperature/topP/topK & forbidden params
+        // 1. gemini-4-hydrogen: thinkingLevel=LOW, maxOutputTokens=4096, omit temperature/topP/topK & forbidden params
         let g4Transport = ScriptedHTTPTransport(steps: [.response(statusCode: 200, body: okResponse)])
         let g4Provider = GeminiProvider(
             config: ProviderEndpointConfig(
@@ -481,7 +442,7 @@ struct GeminiUnifiedArchitectureTests {
         let g4Thinking = try #require(g4Gen["thinkingConfig"] as? [String: Any])
         #expect(g4Thinking["thinkingLevel"] as? String == "LOW")
         #expect(g4Thinking["thinkingBudget"] == nil)
-        #expect(g4Gen["maxOutputTokens"] as? Int == 2048)
+        #expect(g4Gen["maxOutputTokens"] as? Int == 4096)
         #expect(g4Gen["responseMimeType"] as? String == "application/json")
         #expect(g4Gen["temperature"] == nil)
         #expect(g4Gen["topP"] == nil)
@@ -490,7 +451,7 @@ struct GeminiUnifiedArchitectureTests {
         #expect(g4Gen["presencePenalty"] == nil)
         #expect(g4Gen["candidateCount"] == nil)
 
-        // 2. gemini-3.8-flash fallback: thinkingLevel=LOW, maxOutputTokens=2048, no forbidden params
+        // 2. gemini-3.8-flash fallback: thinkingLevel=LOW, maxOutputTokens=4096, no forbidden params
         let g38Transport = ScriptedHTTPTransport(steps: [.response(statusCode: 200, body: okResponse)])
         let g38Provider = GeminiProvider(
             config: ProviderEndpointConfig(
@@ -515,7 +476,7 @@ struct GeminiUnifiedArchitectureTests {
         let g38Thinking = try #require(g38Gen["thinkingConfig"] as? [String: Any])
         #expect(g38Thinking["thinkingLevel"] as? String == "LOW")
         #expect(g38Thinking["thinkingBudget"] == nil)
-        #expect(g38Gen["maxOutputTokens"] as? Int == 2048)
+        #expect(g38Gen["maxOutputTokens"] as? Int == 4096)
         #expect(g38Gen["frequencyPenalty"] == nil)
         #expect(g38Gen["presencePenalty"] == nil)
         #expect(g38Gen["candidateCount"] == nil)
@@ -544,11 +505,108 @@ struct GeminiUnifiedArchitectureTests {
 }
 
 extension GeminiUnifiedArchitectureTests {
+    @Test func sanitizedHTTPDetail() {
+        let data = Data(#"{"error":{"status":"UNAVAILABLE","code":503,"message":"Model overloaded. try again https://private.invalid/?key=secret open Safari 用户指令"}}"#.utf8)
+        let detail = GeminiProvider.httpDetail(data, excluding: ["try again", "secret"])
+        #expect(!detail.contains("try again"))
+        #expect(detail.contains("UNAVAILABLE") && detail.contains("503") && detail.contains("Model overloaded"))
+        #expect(!detail.contains("private") && !detail.contains("secret") && !detail.contains("Safari"))
+        #expect(detail.utf8.count <= 120 && detail.allSatisfy(\.isASCII))
+        #expect(GeminiProvider.httpDetail(Data("private".utf8)).isEmpty)
+    }
+
+    @Test func prewarmUsesBatchCacheWithoutHTTP() async throws {
+        let base = InMemorySecretStore(["GEMINI_API_KEY": "fixture"])
+        let transport = ScriptedHTTPTransport(steps: [.response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"测试"}]}}]}"#)])
+        let provider = HybridSTTProvider(config: AppConfig.default.voice, environment: [:],
+            secretStore: CachedSecretStore(base: base), transport: transport)
+        provider.prewarmSecret()
+        try base.delete(account: "GEMINI_API_KEY")
+        #expect(await transport.capturedRequests.isEmpty)
+        let trace = TurnLatency()
+        _ = try await TurnLatency.$current.withValue(trace) { try await provider.transcribe(wavData: sampleWAV) }
+        #expect(trace.summary.contains("secretCacheHit=true"))
+        #expect(await transport.capturedRequests.count == 1)
+    }
+
+    @Test(arguments: ["gemini-4-hydrogen", "gemini-3.8-flash"])
+    func legacyPlannerOrder(primary: String) async throws {
+        for custom in [nil, [], ["gemini-custom"]] as [[String]?] {
+            var config = AppConfig.default
+            config.providers.gemini.model = primary
+            config.providers.gemini.fallbackModels = custom
+            let saved = try JSONEncoder().encode(config)
+            let transport = ScriptedHTTPTransport(steps: Array(repeating: .response(statusCode: 503, body: ""), count: 3))
+            let router = ConfiguredAIProviderRouter(config: try JSONDecoder().decode(AppConfig.self, from: saved),
+                environment: ["GEMINI_API_KEY": "mock"], secretStore: InMemorySecretStore(), transport: transport)
+            _ = try? await router.planActions(userCommand: "fixture", perception: samplePerception, optionalVisionJPEG: nil)
+            let expected = custom.map { [primary] + $0 } ?? ["gemini-helium", "gemini-3.8-flash", "gemini-4-hydrogen"]
+            #expect(await transport.capturedRequests.map { $0.url?.lastPathComponent } == expected.map { $0 + ":generateContent" })
+        }
+    }
+
+    @Test(arguments: [false, true]) func weightedBudgetAndRecovery(fast: Bool) async throws {
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let health = PlannerModelHealth(now: { clock.withLock { $0 } })
+        let durations = fast ? [800,6000,6000,800,5200,5997] : [5000,5000,4000,800,5200,6000]
+        let failures = Array(repeating: ScriptedHTTPTransport.Step.response(statusCode: 503, body: ""), count: 5)
+        let transport = ScriptedHTTPTransport(steps: failures + [.error(URLError(.timedOut))]) { n in
+            clock.withLock { $0 += .milliseconds(durations[min(n,6)-1]) }
+        }
+        let provider = GeminiProvider(config: AppConfig.default.providers.gemini, apiKey: "mock", transport: transport, health: health)
+        for _ in 0..<3 {
+            _ = try? await provider.planTask(userCommand: "fixture", perception: samplePerception, optionalVisionJPEG: nil)
+        }
+        let requests = await transport.capturedRequests
+        let budgets = fast ? [5000,6000,6000,6000,5200,6000] : [5000,5000,4000,6000,5200,6000]
+        #expect(requests.map { Int($0.timeoutInterval * 1000) } == budgets)
+        #expect(requests.map { $0.url?.lastPathComponent } == ["helium","3.8-flash","4-hydrogen","3.8-flash","4-hydrogen","4-hydrogen"].map { "gemini-\($0):generateContent" })
+    }
+
+    @Test func plannerHealth() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let health = PlannerModelHealth(now: { clock.withLock { $0 } })
+        let ok = ScriptedHTTPTransport.Step.response(statusCode: 200,
+            body: #"{"candidates":[{"content":{"parts":[{"text":"[{\"action\":\"look\"}]" }]}}]}"#)
+        let transport = ScriptedHTTPTransport(steps: [
+            .response(statusCode: 503, body: ""), .error(URLError(.timedOut)), ok,
+            ok, ok, ok
+        ])
+        var config = AppConfig.default.providers.gemini
+        config.model = "gemini-a"
+        config.fallbackModels = ["gemini-b", "gemini-c"]
+        func plan() async throws {
+            let provider = GeminiProvider(config: config, apiKey: "mock", transport: transport, health: health)
+            _ = try await provider.planActions(userCommand: "fixture", perception: samplePerception, optionalVisionJPEG: nil)
+        }
+        try await plan()
+        clock.withLock { $0 += .seconds(239) }
+        try await plan()
+        health.demote("gemini-c")
+        try await plan()
+        clock.withLock { $0 += .seconds(1) }
+        try await plan()
+        #expect(health.cooling(in: ["gemini-a", "gemini-b", "gemini-c"]) == ["gemini-c"])
+        let paths = await transport.capturedRequests.map { $0.url?.lastPathComponent }
+        #expect(paths == ["a", "b", "c", "c", "b", "a"].map { "gemini-\($0):generateContent" })
+    }
+
+    @Test func batchDefaultAndExplicitLiveOverride() throws {
+        let encoded = try JSONEncoder().encode(AppConfig.default.voice)
+        var fields = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        fields.removeValue(forKey: "enableLiveSTT")
+        let legacy = try JSONDecoder().decode(VoiceConfig.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(!legacy.enableLiveSTT)
+        fields["enableLiveSTT"] = true
+        let enabled = try JSONDecoder().decode(VoiceConfig.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(enabled.enableLiveSTT)
+    }
+
     @Test(arguments: [503, 429, 404, -1001])
     func plannerFallbackAndMetrics(status: Int) async throws {
         let failure: ScriptedHTTPTransport.Step = status < 0 ? .error(URLError(.timedOut)) :
             .response(statusCode: status, body: "privateFixture")
-        let steps = Array(repeating: failure, count: status == 404 ? 1 : 2)
+        let steps = [failure]
         let transport = ScriptedHTTPTransport(steps: steps + [
             .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"[{\"action\":\"clickElement\",\"id\":1}]"}]}}]}"#)
         ])
@@ -564,17 +622,36 @@ extension GeminiUnifiedArchitectureTests {
         #expect(requests.count == steps.count + 1)
         #expect(requests.last?.url?.path == "/models/gemini-future:generateContent")
         for request in requests {
-            #expect(request.timeoutInterval <= 3)
+            #expect(request.timeoutInterval == 6)
             let body = try #require(try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any])
             let generation = try #require(body["generationConfig"] as? [String: Any])
-            #expect(generation["maxOutputTokens"] as? Int == 2048)
+            #expect(generation["maxOutputTokens"] as? Int == 4096)
             #expect((generation["thinkingConfig"] as? [String: String])?["thinkingLevel"] == "LOW")
             #expect(String(decoding: request.httpBody!, as: UTF8.self).contains("inlineData"))
         }
         let statuses = steps.map { _ in status < 0 ? "timeout" : String(status) } + ["200"]
         #expect(trace.summary.contains("llmHTTPStatus=" + statuses.joined(separator: ">")))
         #expect(trace.summary.contains("fallbackModelUsed=gemini-future"))
+        let expected = "gemini-main"
+        #expect(trace.summary.contains("demotedModels=" + expected))
         #expect(trace.summary.contains("llmAttemptCount=\(requests.count)"))
+    }
+
+    @Test func plannerRecoversFromBadResponses() async throws {
+        let failures: [ScriptedHTTPTransport.Step] = [
+            .error(URLError(.networkConnectionLost)), .response(statusCode: 200, body: "{}"),
+            .response(statusCode: 200, body: "{"),
+            .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"[{"}]}}]}"#)
+        ]
+        for failure in failures {
+            let transport = ScriptedHTTPTransport(steps: [failure,
+                .response(statusCode: 200, body: #"{"candidates":[{"content":{"parts":[{"text":"[{\"action\":\"clickElement\",\"id\":1}]"}]}}]}"#)])
+            let provider = GeminiProvider(config: AppConfig.default.providers.gemini, apiKey: "mock",
+                                          transport: transport, health: PlannerModelHealth())
+            let actions = try await provider.planActions(userCommand: "fixture", perception: samplePerception, optionalVisionJPEG: nil)
+            #expect(actions.count == 1)
+            #expect(await transport.capturedRequests.count == 2)
+        }
     }
 
     @Test func plannerExhaustionAndAuthStop() async throws {
@@ -587,9 +664,9 @@ extension GeminiUnifiedArchitectureTests {
             } catch let AIProviderError.httpError(status, message) {
                 #expect(status == code)
                 #expect(!message.contains("privateFixture"))
-                if code == 503 { #expect(message.contains("4 次")) }
+                if code == 503 { #expect(message.contains("3 次")) }
             }
-            #expect(await transport.capturedRequests.count == (code == 503 ? 4 : 1))
+            #expect(await transport.capturedRequests.count == (code == 503 ? 3 : 1))
         }
     }
 }
@@ -604,6 +681,7 @@ extension GeminiUnifiedArchitectureTests {
                 try await provider.planActions(userCommand: "fixture", perception: samplePerception, optionalVisionJPEG: nil)
             }
         }
+        #expect(trace.summary.contains("demotedModels=none"))
         #expect(trace.summary.contains("llmHTTPStatus=cancelled"))
         #expect(await transport.capturedRequests.count == 1)
     }

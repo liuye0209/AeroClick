@@ -14,6 +14,10 @@ struct SilenceEndpointDetector: Sendable {
     static let defaultNoSpeechTimeoutSeconds: Double = 6.0
 
     let noSpeechTimeoutSeconds: Double
+    private let silenceLimit: Int
+    private var peak = 0.0
+    private var lastRMS = 0.0
+    private var steadyFrames = 0
     private var lowByte: UInt8?
     private var energy = 0.0
     private var samples = 0
@@ -21,13 +25,17 @@ struct SilenceEndpointDetector: Sendable {
     private var voicedFrames = 0
     private var speaking = false
     private var silence = 0
+    private(set) var silenceResetCount = 0
+    var trailingSilenceMs: Int { silence / 16 }
     private var totalBytes = 0
     private var finished = false
     private(set) var endReason: RecordingEndReason?
 
     var hasDetectedSpeech: Bool { speaking }
 
-    init(noSpeechTimeoutSeconds: Double = Self.defaultNoSpeechTimeoutSeconds) {
+    init(noSpeechTimeoutSeconds: Double = Self.defaultNoSpeechTimeoutSeconds,
+         silenceMs: Int = 800) {
+        silenceLimit = min(6000, max(200, silenceMs)) * 16
         self.noSpeechTimeoutSeconds = noSpeechTimeoutSeconds
     }
 
@@ -48,15 +56,27 @@ struct SilenceEndpointDetector: Sendable {
             let rms = (energy / 320).squareRoot()
             energy = 0
             samples = 0
-            if rms > max(180, noise * (speaking ? 1.8 : 3)) {
+            // A sustained drop is likely a raised ambient floor. A new rise resets the tail.
+            let stable = abs(rms - lastRMS) <= max(20, lastRMS * 0.08)
+            steadyFrames = stable ? steadyFrames + 1 : 0
+            let rising = rms > max(180, lastRMS * 1.35)
+            lastRMS = rms
+            let stableDrop = (steadyFrames >= 25 && rms < peak * 0.85)
+                || (steadyFrames >= 50 && rms < peak * 0.95)
+            let tail = speaking && !rising && (rms < peak * 0.32 || stableDrop)
+            if !tail && (rms > max(180, noise * (speaking ? 1.8 : 3)) || (speaking && rising)) {
+                peak = max(steadyFrames > 0 ? peak : peak * 0.99, rms)
                 voicedFrames += 1
                 if voicedFrames >= 3 { speaking = true }
-                silence = 0
+                if silence > 0 && voicedFrames >= 2 {
+                    silenceResetCount += 1
+                    silence = 0
+                }
             } else {
                 noise += (rms - noise) * 0.06
                 voicedFrames = 0
                 if speaking { silence += 320 }
-                if silence >= 19_200 {
+                if silence >= silenceLimit {
                     finished = true
                     endReason = .speechEnded
                     return .speechEnded
@@ -92,6 +112,12 @@ final class RecordingEndpoint: Sendable {
     private let finish: @MainActor @Sendable (RecordingEndReason) -> Void
     let automatic: Bool
 
+    func recordEnd(in trace: TurnLatency) {
+        let detector = state.withLock { $0.detector }
+        trace.set("trailingSilenceMs", String(detector.trailingSilenceMs))
+        trace.set("silenceResetCount", String(detector.silenceResetCount))
+    }
+
     var hasActiveNoSpeechTimer: Bool {
         state.withLock { $0.noSpeechTask != nil }
     }
@@ -104,6 +130,7 @@ final class RecordingEndpoint: Sendable {
         mode: VoiceTriggerMode,
         maxBytes: Int,
         noSpeechTimeoutSeconds: Double = SilenceEndpointDetector.defaultNoSpeechTimeoutSeconds,
+        silenceMs: Int = 800,
         noSpeechSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         maxDurationSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         enableMaxDurationTimer: Bool = true,
@@ -112,7 +139,7 @@ final class RecordingEndpoint: Sendable {
         automatic = mode == .tapToTalk
         self.finish = finish
         self.state = OSAllocatedUnfairLock(
-            initialState: State(detector: SilenceEndpointDetector(noSpeechTimeoutSeconds: noSpeechTimeoutSeconds))
+            initialState: State(detector: SilenceEndpointDetector(noSpeechTimeoutSeconds: noSpeechTimeoutSeconds, silenceMs: silenceMs))
         )
 
         if automatic && noSpeechTimeoutSeconds > 0 {

@@ -2,16 +2,13 @@ import Foundation
 
 /// Cloud-first Gemini native `generateContent` audio transcription client (`gemini-transcribe-1`).
 public struct GeminiTranscribeSTTProvider: STTProvider {
-    private static let maxRetries = 1
-    public static let defaultRetryDelayNanoseconds: UInt64 = 500_000_000
-
     private let endpointURL: URL
     private let model: String
     private let apiKey: String
     private let apiKeyEnvName: String
     private let apiKeySource: SecretSource
+    private let customVocabulary: [String]
     private let language: String?
-    private let retryDelayNanoseconds: UInt64
     private let transport: any HTTPDataTransport
 
     public init(
@@ -21,7 +18,7 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
         apiKeyEnvName: String = "GEMINI_API_KEY",
         apiKeySource: SecretSource? = nil,
         language: String? = "zh",
-        retryDelayNanoseconds: UInt64 = defaultRetryDelayNanoseconds,
+        customVocabulary: [String] = [],
         transport: any HTTPDataTransport = URLSessionHTTPTransport(timeoutInterval: 20)
     ) {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -30,8 +27,8 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
         self.apiKey = trimmedKey
         self.apiKeyEnvName = apiKeyEnvName
         self.apiKeySource = apiKeySource ?? (trimmedKey.isEmpty ? .missing : .config)
+        self.customVocabulary = customVocabulary
         self.language = VoiceConfig.normalizedSTTLanguage(language)
-        self.retryDelayNanoseconds = retryDelayNanoseconds
         self.transport = transport
     }
 
@@ -56,7 +53,7 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
         }
 
         let languageCodes = Self.resolveLanguageCodes(from: language)
-        let requestBody = try Self.buildRequestBody(wavData: wavData, languageCodes: languageCodes)
+        let requestBody = try Self.buildRequestBody(wavData: wavData, languageCodes: languageCodes, customVocabulary: customVocabulary)
 
         var request = URLRequest(url: targetURL)
         request.httpMethod = "POST"
@@ -70,25 +67,7 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
             "STT gemini request: host=\(host, privacy: .public) model=\(self.model, privacy: .public) language=\(langLabel, privacy: .public) wavBytes=\(wavData.count, privacy: .public) apiKeyPresent=true keySource=\(self.apiKeySource.rawValue, privacy: .public)"
         )
 
-        var attempt = 0
-        while true {
-            do {
-                return try await performSingleAttempt(request: request, host: host)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch let sttError as STTError where attempt < Self.maxRetries && Self.isRetryable(sttError) {
-                attempt += 1
-                TurnLatency.current?.set("retryCount", String(attempt))
-                TurnLatency.current?.append("retryReason", sttError.retryReason)
-                let delayMs = retryDelayNanoseconds / 1_000_000
-                AeroLogger.audio.warning(
-                    "STT gemini retryable error (attempt=\(attempt, privacy: .public)/\(Self.maxRetries, privacy: .public), backoffMs=\(delayMs, privacy: .public)): \(sttError.retryReason, privacy: .public)"
-                )
-                if retryDelayNanoseconds > 0 {
-                    try await Task.sleep(nanoseconds: retryDelayNanoseconds)
-                }
-            }
-        }
+        return try await performSingleAttempt(request: request, host: host)
     }
 
     private func performSingleAttempt(request: URLRequest, host: String) async throws -> STTResult {
@@ -116,6 +95,7 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
             throw error
         }
 
+        TurnLatency.current?.recordUsage(data)
         guard (200..<300).contains(response.statusCode) else {
             let rawDetail = String(data: data.prefix(240), encoding: .utf8) ?? ""
             let safeDetail = DiagnosticReportRedactor.redact(rawDetail)
@@ -144,17 +124,6 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
             "STT gemini succeeded: status=\(response.statusCode, privacy: .public) textLen=\(cleaned.count, privacy: .public)"
         )
         return STTResult(text: cleaned, detectedLanguage: nil, provider: .cloudGemini)
-    }
-
-    private static func isRetryable(_ error: STTError) -> Bool {
-        switch error {
-        case .networkTimeout, .networkError:
-            return true
-        case let .httpError(statusCode, _):
-            return statusCode == 429 || (500..<600).contains(statusCode)
-        default:
-            return false
-        }
     }
 
     public static func resolveEndpointURL(baseOrFullURL: URL, model: String) -> URL? {
@@ -221,6 +190,7 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
             struct AudioTranscriptionConfig: Encodable {
                 let mode: String
                 let languageCodes: [String]?
+                let customVocabulary: [String]?
             }
             let audioTranscriptionConfig: AudioTranscriptionConfig
         }
@@ -246,7 +216,7 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
         let candidates: [Candidate]?
     }
 
-    static func buildRequestBody(wavData: Data, languageCodes: [String]?) throws -> Data {
+    static func buildRequestBody(wavData: Data, languageCodes: [String]?, customVocabulary: [String] = []) throws -> Data {
         let payload = GenerateContentRequest(
             contents: [
                 .init(
@@ -264,7 +234,8 @@ public struct GeminiTranscribeSTTProvider: STTProvider {
             generationConfig: .init(
                 audioTranscriptionConfig: .init(
                     mode: "SMART",
-                    languageCodes: languageCodes
+                    languageCodes: languageCodes,
+                    customVocabulary: customVocabulary.isEmpty ? nil : customVocabulary
                 )
             )
         )

@@ -630,7 +630,7 @@ struct LatencyOptimizationTests {
 
     @Test("PerceptionCompiler strips decorative punctuation-only OCR noise and enforces tightened default budgets")
     func perceptionSlimmingAndAudioTailBudget() {
-        #expect(PerceptionCompilerPolicy.default.maxElements == 45)
+        #expect(PerceptionCompilerPolicy.default.maxElements == 60)
         #expect(AudioRecorder.defaultTailDelayNanoseconds >= 60_000_000)
         #expect(AudioRecorder.defaultTailDelayNanoseconds <= 80_000_000)
 
@@ -675,6 +675,6 @@ struct LatencyOptimizationTests {
         )
 
         #expect(compiled.fusedElementCount == 1)
-        #expect(compiled.manifest == #"[1] text "提交订单""#)
+        #expect(compiled.manifest == #"[1] text "提交订单" enabled=true layer=main"#)
     }
 }

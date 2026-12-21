@@ -22,11 +22,11 @@ public enum AppAliasResolver: Sendable {
     }
 
     private static let catalog: [AliasEntry] = [
-        AliasEntry(displayName: "提醒事项", aliases: ["提醒事项", "reminders"],
+        AliasEntry(displayName: "提醒事项", aliases: ["提醒事项", "提醒", "待办", "reminders"],
                    bundleIdentifiers: ["com.apple.reminders"], appNames: ["Reminders"]),
         AliasEntry(
             displayName: "微信",
-            aliases: ["微信", "wechat", "weixin", "wx"],
+            aliases: ["微信", "微信电脑版", "wechat", "weixin", "wx"],
             bundleIdentifiers: ["com.tencent.xinWeChat"],
             appNames: ["WeChat", "微信"]
         ),
@@ -38,43 +38,43 @@ public enum AppAliasResolver: Sendable {
         ),
         AliasEntry(
             displayName: "Google Chrome",
-            aliases: ["chrome", "google chrome", "谷歌", "谷歌浏览器"],
+            aliases: ["chrome", "克罗姆", "chrome浏览器", "google chrome", "谷歌", "谷歌浏览器"],
             bundleIdentifiers: ["com.google.Chrome"],
             appNames: ["Google Chrome"]
         ),
         AliasEntry(
             displayName: "Safari",
-            aliases: ["safari", "自带浏览器", "苹果浏览器"],
+            aliases: ["safari", "safari浏览器", "萨法里", "自带浏览器", "苹果浏览器"],
             bundleIdentifiers: ["com.apple.Safari"],
             appNames: ["Safari"]
         ),
         AliasEntry(
             displayName: "访达",
-            aliases: ["访达", "finder", "文件管理器", "文件夹"],
+            aliases: ["访达", "文件管理", "finder", "文件管理器", "文件夹"],
             bundleIdentifiers: ["com.apple.finder"],
             appNames: ["Finder"]
         ),
         AliasEntry(
             displayName: "终端",
-            aliases: ["终端", "terminal", "命令行"],
+            aliases: ["终端", "苹果终端", "终端机", "terminal", "命令行"],
             bundleIdentifiers: ["com.apple.Terminal"],
             appNames: ["Terminal"]
         ),
         AliasEntry(
             displayName: "备忘录",
-            aliases: ["备忘录", "notes", "便签"],
+            aliases: ["备忘录", "苹果备忘录", "notes", "便签"],
             bundleIdentifiers: ["com.apple.Notes"],
             appNames: ["Notes"]
         ),
         AliasEntry(
             displayName: "系统设置",
-            aliases: ["设置", "系统设置", "偏好设置", "settings", "system settings"],
+            aliases: ["设置", "系统偏好设置", "系统设置", "偏好设置", "settings", "system settings"],
             bundleIdentifiers: ["com.apple.systempreferences"],
             appNames: ["System Settings", "System Preferences"]
         ),
         AliasEntry(
             displayName: "日历",
-            aliases: ["日历", "calendar"],
+            aliases: ["日历", "苹果日历", "calendar"],
             bundleIdentifiers: ["com.apple.iCal"],
             appNames: ["Calendar"]
         ),
@@ -92,49 +92,49 @@ public enum AppAliasResolver: Sendable {
         ),
         AliasEntry(
             displayName: "音乐",
-            aliases: ["音乐", "music", "apple music"],
+            aliases: ["音乐", "苹果音乐", "music", "apple music"],
             bundleIdentifiers: ["com.apple.Music"],
             appNames: ["Music"]
         ),
         AliasEntry(
             displayName: "网易云音乐",
-            aliases: ["网易云", "网易云音乐", "netease music"],
+            aliases: ["网易云", "云音乐", "neteasemusic", "网易云音乐", "netease music"],
             bundleIdentifiers: ["com.netease.163music"],
             appNames: ["NeteaseMusic", "网易云音乐"]
         ),
         AliasEntry(
             displayName: "QQ",
-            aliases: ["qq", "腾讯qq"],
+            aliases: ["qq", "扣扣", "企鹅", "腾讯qq"],
             bundleIdentifiers: ["com.tencent.qq"],
             appNames: ["QQ"]
         ),
         AliasEntry(
             displayName: "钉钉",
-            aliases: ["钉钉", "dingtalk"],
+            aliases: ["钉钉", "钉钉办公", "dingtalk"],
             bundleIdentifiers: ["com.alibaba.DingTalkMac"],
             appNames: ["DingTalk", "钉钉"]
         ),
         AliasEntry(
             displayName: "飞书",
-            aliases: ["飞书", "lark", "feishu"],
+            aliases: ["飞书", "飞书办公", "lark", "feishu"],
             bundleIdentifiers: ["com.electron.lark", "com.bytedance.lark"],
             appNames: ["Lark", "Feishu", "飞书"]
         ),
         AliasEntry(
             displayName: "VS Code",
-            aliases: ["vscode", "vs code", "visual studio code"],
+            aliases: ["vscode", "代码编辑器", "vs代码", "vs code", "visual studio code"],
             bundleIdentifiers: ["com.microsoft.VSCode"],
             appNames: ["Visual Studio Code"]
         ),
         AliasEntry(
             displayName: "Cursor",
-            aliases: ["cursor"],
+            aliases: ["cursor", "cursor编辑器"],
             bundleIdentifiers: ["com.todesktop.230313mzl4w4u92"],
             appNames: ["Cursor"]
         ),
         AliasEntry(
             displayName: "Xcode",
-            aliases: ["xcode"],
+            aliases: ["xcode", "x code"],
             bundleIdentifiers: ["com.apple.dt.Xcode"],
             appNames: ["Xcode"]
         ),
@@ -152,7 +152,7 @@ public enum AppAliasResolver: Sendable {
         ),
         AliasEntry(
             displayName: "计算器",
-            aliases: ["计算器", "calculator"],
+            aliases: ["计算器", "计算机", "计算工具", "calculator"],
             bundleIdentifiers: ["com.apple.calculator"],
             appNames: ["Calculator"]
         ),
@@ -176,13 +176,13 @@ public enum AppAliasResolver: Sendable {
         ),
         AliasEntry(
             displayName: "Arc",
-            aliases: ["arc", "arc浏览器"],
+            aliases: ["arc", "arc 浏览器", "arc浏览器"],
             bundleIdentifiers: ["company.thebrowser.Browser"],
             appNames: ["Arc"]
         ),
         AliasEntry(
             displayName: "Microsoft Edge",
-            aliases: ["edge", "microsoft edge"],
+            aliases: ["edge", "edge浏览器", "微软浏览器", "微软edge", "microsoft edge"],
             bundleIdentifiers: ["com.microsoft.edgemac"],
             appNames: ["Microsoft Edge"]
         ),
@@ -264,6 +264,7 @@ public struct FastPathMatch: Sendable, Equatable {
     public let action: AssistantAction
     public let hudSummary: String
     public let isStopCommand: Bool
+    fileprivate(set) var searchURL: URL?
 
     public init(action: AssistantAction, hudSummary: String, isStopCommand: Bool = false) {
         self.action = action
@@ -443,7 +444,9 @@ public enum LocalCommandRouter: Sendable {
         _ rawTranscript: String,
         activeBundleIdentifier: String? = nil,
         lastScroll: ScrollMemory? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        searchEngine: String = "google",
+        isApplication: (String) -> Bool = { _ in false }
     ) -> FastPathMatch? {
         var cleaned = LocalFastPath.normalizeOuter(rawTranscript)
         guard !cleaned.isEmpty else { return nil }
@@ -458,6 +461,8 @@ public enum LocalCommandRouter: Sendable {
         }
 
         let lower = cleaned.lowercased()
+
+        if let search = LocalFastPath.browserSearch(rawTranscript, engine: searchEngine) { return search }
 
         // 1. Whole-sentence stop / cancel / don't move
         if stopCommands.contains(lower) {
@@ -588,7 +593,7 @@ public enum LocalCommandRouter: Sendable {
             return FastPathMatch(action: .hotkey(key: "t", modifiers: [.command]), hudSummary: "✓ 已新建终端标签")
         }
 
-        // 9. Existing openApp / openURL direct match
+        if let quit = LocalFastPath.matchQuitCommand(cleaned, isApplication: isApplication) { return quit }
         return LocalFastPath.matchOpenCommand(cleaned)
     }
 
@@ -629,7 +634,7 @@ public enum LocalFastPath: Sendable {
     ]
 
     private static let chineseOpenPrefixes = [
-        "打开一下", "启动一下", "切换到", "切到", "打开", "启动", "开启", "开一下", "运行",
+        "打开一下", "启动一下", "切换到", "切到", "回到", "打开", "启动", "开启", "开一下", "运行",
     ]
 
     private static let englishOpenPrefixes = [
@@ -676,14 +681,60 @@ public enum LocalFastPath: Sendable {
         _ rawTranscript: String,
         activeBundleIdentifier: String? = nil,
         lastScroll: ScrollMemory? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        searchEngine: String = "google"
     ) -> FastPathMatch? {
         LocalCommandRouter.match(
             rawTranscript,
             activeBundleIdentifier: activeBundleIdentifier,
             lastScroll: lastScroll,
-            now: now
+            now: now, searchEngine: searchEngine
         )
+    }
+
+    static func scopedSearch(_ text: String) -> Bool {
+        let compact = text.filter { !$0.isWhitespace }
+        return compact.range(of: #"当前页|页面|页内|本页|网页内|本地|在微信|在.{1,24}(里|内|中|搜|查)|.{1,16}(里|内)(搜|查)|^(微信|设置|文件|通讯录|聊天记录)(搜|查)|(?:设置|文件|微信|应用|软件|文档|聊天记录)(?:里|内|中)|(?:搜|查)(?:索|一下)?(?:微信|设置|文件)(?:联系人|聊天记录|中的)"#,
+                             options: .regularExpression) != nil
+    }
+
+    static func browserSearch(_ raw: String, engine: String) -> FastPathMatch? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = stripPolitePrefixes(text)
+        guard let prefix = ["搜索一下", "搜一下", "搜索", "搜", "查一下", "查"].first(where: cleaned.hasPrefix),
+              prefix != "查" || text.hasPrefix("帮我查") && !text.hasPrefix("帮我查找"),
+              !scopedSearch(cleaned) else { return nil }
+        let query = cleaned.dropFirst(prefix.count).trimmingCharacters(in: CharacterSet(charactersIn: " ：:。\t\n"))
+        let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        guard !query.isEmpty, let encoded = query.addingPercentEncoding(withAllowedCharacters: safe) else { return nil }
+        let template: String
+        switch engine.lowercased() {
+        case "google": template = "https://www.google.com/search?q={query}"
+        case "bing": template = "https://www.bing.com/search?q={query}"
+        case "baidu": template = "https://www.baidu.com/s?wd={query}"
+        default:
+            guard engine.hasPrefix("https://"),
+                  let slash = engine.dropFirst(8).firstIndex(of: "/"),
+                  !engine[..<slash].contains("{query}"), engine[slash...].contains("{query}"),
+                  !engine.contains("#"), !engine.contains("\\") else { return nil }
+            template = engine
+        }
+        let target = template.replacingOccurrences(of: "{query}", with: encoded)
+        guard let url = sanitizeWebURL(target), url.user == nil, url.password == nil, url.port == nil else { return nil }
+        var match = FastPathMatch(action: .openURL(url: url.absoluteString), hudSummary: "✓ 已打开搜索")
+        match.searchURL = url
+        return match
+    }
+
+    static func matchQuitCommand(_ text: String, isApplication: (String) -> Bool) -> FastPathMatch? {
+        guard let prefix = ["关闭", "关掉", "退出", "quit ", "exit ", "close "].first(where: text.lowercased().hasPrefix) else { return nil }
+        let target = stripTrailingFillers(String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces))
+        guard !target.isEmpty, !containsCompoundIntent(target),
+              target.range(of: #"窗口|标签|页面|网页|选项卡|\b(?:tabs?|windows?|pages?)\b"#,
+                           options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+        let app = AppAliasResolver.resolve(target)
+        guard !app.bundleIdentifiers.isEmpty || isApplication(target) else { return nil }
+        return FastPathMatch(action: .quitApp(target), hudSummary: "正在退出 " + app.displayName)
     }
 
     static func matchOpenCommand(_ cleaned: String) -> FastPathMatch? {

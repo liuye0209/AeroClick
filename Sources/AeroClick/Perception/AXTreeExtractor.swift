@@ -183,11 +183,12 @@ public enum SensitiveContentFilter: Sendable {
         if node.role == "AXSecureTextField" || node.subrole == "AXSecureTextField" {
             return true
         }
+        if [node.title, node.axDescription, node.value].compactMap({ $0 }).contains(where: isSensitiveText) { return true }
         if inputRoles.contains(node.role) {
             let metadata = [node.title, node.axDescription, node.subrole]
                 .compactMap { $0?.lowercased() }
                 .joined(separator: " ")
-            if passwordFieldKeywords.contains(where: { metadata.contains($0) }) {
+            if (passwordFieldKeywords + otpKeywords).contains(where: { metadata.contains($0) }) {
                 return true
             }
         }
@@ -209,13 +210,15 @@ public enum SensitiveContentFilter: Sendable {
 
         // 2. OTP / verification code keyword accompanied by a 4-8 digit or alphanumeric code
         if otpKeywords.contains(where: { lower.contains($0) }) {
-            if containsDigitRun(in: trimmed, minLength: 4, maxLength: 8) {
+            if containsDigitRun(in: trimmed, minLength: 4, maxLength: 8) ||
+                trimmed.split(whereSeparator: { !$0.isASCII || (!$0.isLetter && !$0.isNumber) })
+                    .contains(where: { (4...8).contains($0.count) && $0.contains(where: \.isNumber) }) {
                 return true
             }
         }
 
         // 3. Standalone authenticator-style 6-digit split code ("482 910" or "482-910")
-        if isStandaloneSplitSixDigitCode(trimmed) {
+        if (trimmed.count == 6 && trimmed.allSatisfy(\.isNumber)) || isStandaloneSplitSixDigitCode(trimmed) {
             return true
         }
 
@@ -689,6 +692,7 @@ public enum AXTreeExtractor: Sendable {
 
     private static func copyStringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
         guard let raw = copyAttribute(element, attribute) else { return nil }
+        if let number = raw as? NSNumber { return number.stringValue }
         if let str = raw as? String {
             return str
         }

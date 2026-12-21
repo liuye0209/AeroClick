@@ -76,6 +76,15 @@ struct LocalFastPathTests {
         #expect(jaOpen?.action == .openApp(nameOrBundleId: "WeChat"))
     }
 
+    @Test func quitRequiresAnAppTarget() {
+        #expect(LocalFastPath.match("关闭计算器。")?.action == .quitApp("计算器"))
+        #expect(LocalFastPath.match("Quit Safari")?.action == .quitApp("Safari"))
+        #expect(LocalCommandRouter.match("退出 Figma", isApplication: { $0 == "Figma" })?.action == .quitApp("Figma"))
+        for command in ["关闭蓝牙", "关闭当前标签页", "关闭计算器然后打开微信", "close window", "exit full screen"] {
+            #expect(LocalFastPath.match(command) == nil)
+        }
+    }
+
     @Test("Matches URL and well-known website commands locally")
     func matchesOpenURLIntents() {
         let github = LocalFastPath.match("打开 github.com")
@@ -254,5 +263,30 @@ struct LocalFastPathTests {
         // Explicit URLs with a leading web modifier still resolve safely to openURL
         #expect(LocalFastPath.match("打开网页 github.com")?.action == .openURL(url: "https://github.com"))
         #expect(LocalFastPath.match("打开网站 https://openai.com")?.action == .openURL(url: "https://openai.com"))
+    }
+}
+
+extension LocalFastPathTests {
+    @Test func browserSearchAndScope() {
+        for prefix in ["搜", "搜一下", "搜索", "查一下", "帮我查"] {
+            #expect(LocalFastPath.match(prefix + " 中 C++&x=#")?.action ==
+                .openURL(url: "https://www.google.com/search?q=%E4%B8%AD%20C%2B%2B%26x%3D%23"))
+        }
+        for command in ["在微信搜甲", "在文档里查一下甲", "搜索当前页面内容", "搜页面内甲", "页内搜甲",
+                        "搜设置里的声音", "查一下文件里的甲", "帮我查本地文件", "搜索在微信里的甲", "搜一下"] {
+            #expect(LocalFastPath.match(command) == nil)
+            #expect(AppAdapter.match(transcript: command, activeBundleIdentifier: "com.apple.Safari") == nil)
+        }
+        #expect(LocalFastPath.match("搜索测试", searchEngine: "baidu")?.searchURL?.host == "www.baidu.com")
+        #expect(LocalFastPath.match("搜索 C++", searchEngine: "https://example.org/find?q={query}")?.searchURL?.absoluteString ==
+                "https://example.org/find?q=C%2B%2B")
+        #expect(LocalFastPath.match("搜索测试", searchEngine: "https://{query}.example.org/") == nil)
+        for (alias, id) in [("微软浏览器", "com.microsoft.edgemac"), ("苹果终端", "com.apple.Terminal"),
+                            ("扣扣", "com.tencent.qq"), ("代码编辑器", "com.microsoft.VSCode")] {
+            #expect(AppAliasResolver.resolve(alias).bundleIdentifiers.contains(id))
+            for verb in ["回到", "切到", "打开"] {
+                #expect(LocalFastPath.match(verb + alias)?.action == .openApp(nameOrBundleId: alias))
+            }
+        }
     }
 }

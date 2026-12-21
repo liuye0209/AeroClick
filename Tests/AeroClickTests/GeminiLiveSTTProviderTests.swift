@@ -455,7 +455,6 @@ struct GeminiLiveSTTProviderTests {
         (.string(#"{"setupComplete":null}"#), "setupCompleteNotObject", true),
         (.string(#"{"serverContent":false}"#), "serverContentNotObject", true),
         (.string(#"{"error":"hidden"}"#), "errorNotObject", true),
-        (.string(#"{"serverContent":{}}"#), "emptyServerContent", true),
         (.string(#"{"serverContent":{"inputTranscription":1}}"#), "inputTranscriptionNotObject", true),
         (.string(frame), "turnCompleteNotBool", true)
     ]
@@ -495,4 +494,18 @@ struct GeminiLiveSTTProviderTests {
     try await socket.waitForBlockedSend()
     await #expect(throws: STTError.liveRecognitionFailed) { _ = try await session.finish() }
     await socket.checkClosedOnce()
+}
+
+@Test func liveEmptyContentContinues() async throws {
+    let frame = #"{"serverContent":{},"privateName":"hidden"}"#
+    let socket = MockLiveWebSocketTask(receiveSteps: [
+        .message(frame), .message(#"{"setupComplete":{}}"#),
+        .message(#"{"usageMetadata":{}}"#), .afterEnd(frame),
+        .afterEnd(#"{"serverContent":{"turnComplete":true,"inputTranscription":{"text":"OK"}}}"#)
+    ])
+    let session = try await GeminiLiveSTTProvider(endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
+        connector: MockLiveWebSocketConnector(tasks: [socket])).startSession()
+    await session.sendPCMChunk(Data(repeating: 1, count: 3200))
+    let result = try await session.finish()
+    #expect(result.text == "OK")
 }

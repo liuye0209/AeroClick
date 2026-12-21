@@ -128,7 +128,7 @@ enum GeminiLiveServerEvent: Sendable, Equatable {
         }
         let json = try? JSONSerialization.jsonObject(with: rawData)
         let object = json as? [String: Any]
-        func reject(_ branch: String) -> [GeminiLiveServerEvent] {
+        func fingerprint() -> String {
             // Keys can also contain user data. Emit only protocol names and count the rest.
             func keys(_ dict: [String: Any]?, allowed: [String]) -> String {
                 guard let dict else { return "[]" }
@@ -142,8 +142,11 @@ enum GeminiLiveServerEvent: Sendable, Equatable {
             let content = keys(object?["serverContent"] as? [String: Any], allowed: ["generationComplete",
                 "groundingMetadata", "inputTranscription", "interrupted", "modelTurn", "outputTranscription",
                 "turnComplete", "turnCompleteReason", "waitingForInput"])
-            onReject("frameType=\(frameType) byteLength=\(rawData.count) jsonParsed=\(json != nil) "
-                + "topLevelKeys=\(top) serverContentKeys=\(content) rejectBranch=\(branch)")
+            return "frameType=\(frameType) byteLength=\(rawData.count) jsonParsed=\(json != nil) "
+                + "topLevelKeys=\(top) serverContentKeys=\(content)"
+        }
+        func reject(_ branch: String) -> [GeminiLiveServerEvent] {
+            onReject(fingerprint() + " rejectBranch=" + branch)
             return [.malformedResponse]
         }
         guard let root = object else { return reject(json == nil ? "invalidJSON" : "rootNotObject") }
@@ -165,7 +168,6 @@ enum GeminiLiveServerEvent: Sendable, Equatable {
         }
 
         if let sc = root["serverContent"] as? [String: Any] {
-            guard !sc.isEmpty else { return reject("emptyServerContent") }
             if let value = sc["turnComplete"], !(value is Bool) { return reject("turnCompleteNotBool") }
             if let value = sc["inputTranscription"], !(value is [String: Any]) {
                 return reject("inputTranscriptionNotObject")
@@ -180,7 +182,12 @@ enum GeminiLiveServerEvent: Sendable, Equatable {
             }
         }
 
-        return events.isEmpty ? [.ignored] : events
+        if events.isEmpty {
+            let keys = fingerprint()
+            AeroLogger.audio.debug("Live STT ignored \(keys, privacy: .public)")
+            return [.ignored]
+        }
+        return events
     }
 }
 

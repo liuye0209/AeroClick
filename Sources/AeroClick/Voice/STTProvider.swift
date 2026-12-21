@@ -27,6 +27,7 @@ private final class RequestMetrics: NSObject, URLSessionTaskDelegate {
             "requestSendMs": ms(t.requestStartDate, t.requestEndDate),
             "serverWaitMs": ms(t.requestEndDate, t.responseStartDate),
             "responseReadMs": ms(t.responseStartDate, t.responseEndDate),
+            "protocol": t.networkProtocolName ?? "na",
             "reused": String(t.isReusedConnection)
         ]
         fields.withLock { $0 = times }
@@ -42,7 +43,7 @@ private final class RequestMetrics: NSObject, URLSessionTaskDelegate {
 
     func publish(to trace: TurnLatency, status: Int?) {
         let times = fields.withLock { $0 }
-        for key in ["dnsMs", "tcpMs", "tlsMs", "ttfbMs", "reused", "requestSendMs", "serverWaitMs", "responseReadMs"] {
+        for key in ["dnsMs", "tcpMs", "tlsMs", "ttfbMs", "protocol", "reused", "requestSendMs", "serverWaitMs", "responseReadMs"] {
             trace.append(key, times[key] ?? "na")
         }
         trace.append("httpStatus", status.map(String.init) ?? "na")
@@ -60,6 +61,7 @@ extension HTTPDataTransport {
 
     func sendBatch(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         guard let trace = TurnLatency.current else { return try await send(request) }
+        if let start = TurnLatency.batchStart { trace.appendElapsed("sttPreHTTPMs", since: start) }
         let metrics = RequestMetrics()
         var status: Int?
         defer { metrics.publish(to: trace, status: status) }
@@ -734,7 +736,9 @@ public struct HybridSTTProvider: STTProvider {
         switch config.sttStrategy {
         case .cloudFirst:
             do {
-                return try await transcribeCloud(wavData: wavData)
+                return try await TurnLatency.$batchStart.withValue(.now) {
+                    try await transcribeCloud(wavData: wavData)
+                }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -755,13 +759,20 @@ public struct HybridSTTProvider: STTProvider {
         }
     }
 
-    private func transcribeCloud(wavData: Data) async throws -> STTResult {
-        let resolvedSecret = AppConfigStore.resolveSecretWithSource(
-            config.sttAPIKey,
-            envVar: config.sttAPIKeyEnv,
-            environment: environment,
-            secretStore: secretStore
-        )
+    func prewarmSecret() {
+        if config.sttStrategy == .cloudFirst { _ = resolveSecret() }
+    }
+
+    private func resolveSecret() -> ResolvedSecret {
+        AppConfigStore.resolveSecretWithSource(config.sttAPIKey, envVar: config.sttAPIKeyEnv,
+                                               environment: environment, secretStore: secretStore)
+    }
+
+    func transcribeCloud(wavData: Data) async throws -> STTResult {
+        let start = ContinuousClock.now
+        let resolvedSecret = resolveSecret()
+        TurnLatency.current?.appendElapsed("secretResolveMs", since: start)
+        TurnLatency.current?.setIfAbsent("secretCacheHit", "false")
         guard let apiKey = resolvedSecret.value else {
             AeroLogger.audio.error(
                 "STT router [cloudFirst]: missing API key (apiKeyPresent=false, keySource=\(resolvedSecret.source.rawValue, privacy: .public), envVar=\(self.config.sttAPIKeyEnv, privacy: .public); GUI .app does not inherit shell ~/.zshrc)"
@@ -805,7 +816,7 @@ public struct HybridSTTProvider: STTProvider {
             apiKeyEnvName: config.sttAPIKeyEnv,
             apiKeySource: resolvedSecret.source,
             language: config.sttLanguage,
-            retryDelayNanoseconds: cloudRetryDelayNanoseconds,
+            customVocabulary: config.mergedVocabulary,
             transport: transport
         )
         return try await geminiSTT.transcribe(wavData: wavData)

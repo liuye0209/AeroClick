@@ -20,8 +20,11 @@ public enum SoMElementKind: String, Codable, Sendable, Equatable {
 }
 
 /// Single Set-of-Mark (SoM) indexed UI element stored locally with exact screen coordinates.
-/// Only `[id] kind "label"` is serialized to the LLM manifest; coordinates stay strictly local.
+/// Coordinates stay strictly local.
 public struct SoMElement: Codable, Sendable, Equatable, Identifiable {
+    public internal(set) var value: String?
+    public internal(set) var enabled = true
+    public internal(set) var layer = "main"
     public let id: Int
     public let kind: SoMElementKind
     public let label: String
@@ -53,7 +56,8 @@ public struct SoMElement: Codable, Sendable, Equatable, Identifiable {
 
     public var manifestToken: String {
         let escaped = label.replacingOccurrences(of: "\"", with: "'")
-        return "[\(id)] \(kind.rawValue) \"\(escaped)\""
+        let state = value.map { " value=\"\($0.replacingOccurrences(of: "\"", with: "'"))\"" } ?? ""
+        return "[\(id)] \(kind.rawValue) \"\(escaped)\"\(state) enabled=\(enabled) layer=\(layer)"
     }
 }
 
@@ -139,13 +143,13 @@ public struct PerceptionCompilerPolicy: Sendable, Equatable {
     public let axTimeoutSeconds: Float
 
     public init(
-        maxElements: Int = 45,
+        maxElements: Int = 60,
         iouDeduplicationThreshold: Double = 0.45,
         containmentDeduplicationThreshold: Double = 0.70,
         centerDistanceDeduplicationPx: CGFloat = 24.0,
         axTimeoutSeconds: Float = AXTreeExtractor.defaultMessagingTimeoutSeconds
     ) {
-        self.maxElements = max(1, maxElements)
+        self.maxElements = min(60, max(1, maxElements))
         self.iouDeduplicationThreshold = min(max(iouDeduplicationThreshold, 0.1), 1.0)
         self.containmentDeduplicationThreshold = min(max(containmentDeduplicationThreshold, 0.2), 1.0)
         self.centerDistanceDeduplicationPx = max(4, centerDistanceDeduplicationPx)
@@ -157,16 +161,18 @@ public struct PerceptionCompilerPolicy: Sendable, Equatable {
 
 /// Compiled local perception payload ready for zero-image fast-brain prompts and exact local clicking.
 public struct CompiledPerception: Sendable, Equatable {
+    var pool: [SoMElement] = []
+    var pageSize = 60
     public let appName: String
     public let bundleIdentifier: String?
     public let windowTitle: String?
     public let windowAXFrame: CGRect
-    public let elementMap: SoMElementMap
-    public let manifest: String
-    public let estimatedTokens: Int
+    public internal(set) var elementMap: SoMElementMap
+    public internal(set) var manifest: String
+    public internal(set) var estimatedTokens: Int
     public let axNodeCount: Int
     public let ocrLineCount: Int
-    public let fusedElementCount: Int
+    public internal(set) var fusedElementCount: Int
     public let ocrElapsedMilliseconds: Double
     public let axTimedOutOrUnavailable: Bool
     public let windowID: CGWindowID?
@@ -226,6 +232,9 @@ public enum PerceptionCompiler: Sendable {
         var kind: SoMElementKind
         var label: String
         var source: SoMElementSource
+        var value: String? = nil
+        var enabled = true
+        var layer = "main"
         var axFrame: CGRect
     }
 
@@ -273,7 +282,7 @@ public enum PerceptionCompiler: Sendable {
             let cleaned = cleanLabel(line.text)
             guard !cleaned.isEmpty,
                   !isDecorativeOnly(cleaned),
-                  !SensitiveContentFilter.isSensitiveText(cleaned),
+                  !SensitiveContentFilter.isSensitiveText(line.text),
                   isVisible(line.boundingBoxAX, inside: visibleViewport),
                   !overlapsAnyRedactedFrame(line.boundingBoxAX, redactedFrames: redactedFrames)
             else {
@@ -296,7 +305,7 @@ public enum PerceptionCompiler: Sendable {
                     fused[matchIndex].label = cleanedText
                 }
                 fused[matchIndex].source = .fused
-            } else {
+            } else if fused.count < 450 {
                 fused.append(
                     Candidate(
                         kind: .text,
@@ -313,8 +322,7 @@ public enum PerceptionCompiler: Sendable {
             !candidate.label.isEmpty
         }
 
-        let sorted = sortReadingOrder(kept)
-        let limited = Array(sorted.prefix(policy.maxElements))
+        let limited = ElementRanker.rank(sortReadingOrder(kept), intent: "") { ($0.layer, $0.enabled, $0.kind != .text, $0.label, $0.value) }
 
         let elements: [SoMElement] = limited.enumerated().map { index, candidate in
             makeSoMElement(id: index + 1, candidate: candidate, display: display)
@@ -324,7 +332,7 @@ public enum PerceptionCompiler: Sendable {
         let manifest = elements.map(\.manifestToken).joined(separator: " | ")
         let estimatedTokens = AXTreeExtractor.estimateTokens(for: manifest)
 
-        return CompiledPerception(
+        var snapshot = CompiledPerception(
             appName: appName,
             bundleIdentifier: bundleIdentifier,
             windowTitle: windowTitle,
@@ -341,6 +349,9 @@ public enum PerceptionCompiler: Sendable {
             frameHash: frameHash,
             perceptionError: perceptionError ?? (elements.isEmpty ? .perceptionFailed : nil)
         )
+        snapshot.pool = elements
+        snapshot.pageSize = policy.maxElements
+        return snapshot.showing(1)
     }
 
     /// Lightweight OCR-only SoM map builder used by local closed-loop `scrollUntilText` (zero AX IPC, zero LLM).
@@ -422,6 +433,9 @@ public enum PerceptionCompiler: Sendable {
             ? rawAX?.windowFrame
             : ocrScan?.windowAXFrame
 
+        ObservedFrame.latest.withLock {
+            $0 = ObservedFrame(bundle: bundleID, window: frontInfo.id, hash: ocrScan?.frameHash)
+        }
         return compile(
             appName: appName,
             bundleIdentifier: bundleID,
@@ -486,6 +500,7 @@ public enum PerceptionCompiler: Sendable {
     private static func collectAXCandidates(
         from node: AXRawNode,
         depth: Int,
+        inherited: String = "main",
         viewport: CGRect,
         into result: inout [Candidate],
         redactedFrames: inout [CGRect]
@@ -500,7 +515,8 @@ public enum PerceptionCompiler: Sendable {
             return
         }
 
-        if AXTreeExtractor.isInteractiveCandidate(node),
+        let layer = ElementRanker.layer(node.subrole ?? "", parent: ElementRanker.layer(node.role, parent: inherited))
+        if result.count < 450, AXTreeExtractor.isInteractiveCandidate(node),
            isVisible(node.frame, inside: viewport)
         {
             let label = cleanLabel(AXTreeExtractor.bestLabel(for: node))
@@ -510,6 +526,8 @@ public enum PerceptionCompiler: Sendable {
                         kind: mapAXRoleToKind(node.role),
                         label: label,
                         source: .ax,
+                        value: node.value.map { String(cleanLabel($0).prefix(32)) },
+                        enabled: node.isEnabled, layer: layer,
                         axFrame: node.frame
                     )
                 )
@@ -520,7 +538,7 @@ public enum PerceptionCompiler: Sendable {
         for child in node.children {
             collectAXCandidates(
                 from: child,
-                depth: depth + 1,
+                depth: depth + 1, inherited: layer,
                 viewport: viewport,
                 into: &result,
                 redactedFrames: &redactedFrames
@@ -640,7 +658,7 @@ public enum PerceptionCompiler: Sendable {
             height: max(0, br.y - tl.y)
         ).clamped()
 
-        return SoMElement(
+        var element = SoMElement(
             id: id,
             kind: candidate.kind,
             label: candidate.label,
@@ -650,6 +668,10 @@ public enum PerceptionCompiler: Sendable {
             normalizedFrame: normFrame,
             normalizedCenter: normCenter
         )
+        element.value = candidate.value
+        element.enabled = candidate.enabled
+        element.layer = candidate.layer
+        return element
     }
 
     private static func sortReadingOrder(_ candidates: [Candidate]) -> [Candidate] {
@@ -659,7 +681,7 @@ public enum PerceptionCompiler: Sendable {
             if lhsRow != rhsRow {
                 return lhsRow < rhsRow
             }
-            if abs(lhs.axFrame.midX - rhs.axFrame.midX) > 1 {
+            if lhs.axFrame.midX != rhs.axFrame.midX {
                 return lhs.axFrame.midX < rhs.axFrame.midX
             }
             return lhs.axFrame.midY < rhs.axFrame.midY

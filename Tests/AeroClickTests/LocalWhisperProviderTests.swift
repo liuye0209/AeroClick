@@ -435,7 +435,7 @@ struct LocalWhisperProviderTests {
         defer { session.invalidateAndCancel() }
         let transport = URLSessionHTTPTransport(session: session)
         let provider = GeminiTranscribeSTTProvider(endpointURL: endpoint, model: "test",
-            apiKey: "mock", retryDelayNanoseconds: 0, transport: transport)
+            apiKey: "mock", transport: transport)
         let trace = TurnLatency()
         try await TurnLatency.$current.withValue(trace) {
             _ = try await provider.transcribe(wavData: sampleWAV)
@@ -552,7 +552,7 @@ struct LocalWhisperProviderTests {
         #expect(emptyFallbackResult.provider == .localWhisper)
         #expect(await appleSpy.callCount == 0)
 
-        // 3. Cloud 502 after retry -> falls back to local Whisper
+        // 3. Cloud 502 -> falls back to local Whisper
         let serverErrCloud = FailingCloudTransport(statusCode: 502, body: #"{"error":"bad gateway"}"#)
         let serverErrHybrid = HybridSTTProvider(
             config: voiceConfig,
@@ -565,7 +565,7 @@ struct LocalWhisperProviderTests {
         let serverErrResult = try await serverErrHybrid.transcribe(wavData: sampleWAV)
         #expect(serverErrResult.text == "向下滚动")
         #expect(serverErrResult.provider == .localWhisper)
-        #expect(await serverErrCloud.callCount == 2) // initial + 1 retry
+        #expect(await serverErrCloud.callCount == 1)
         #expect(await appleSpy.callCount == 0)
 
         // 4. Cloud 401 unauthorized -> does NOT fall back to local Whisper (surfaces auth failure)

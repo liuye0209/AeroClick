@@ -1,11 +1,19 @@
 .build/
 .swiftpm/
 dist/
+*.app
+*.app/
 *.xcodeproj
 *.xcworkspace
+*.xcuserstate
 .DS_Store
 DerivedData/
+*.log
+Logs/
 *.[wW][aA][vV]
+*.excalidraw
+*.swp
+*~
 
 # Local configuration and credentials
 .env

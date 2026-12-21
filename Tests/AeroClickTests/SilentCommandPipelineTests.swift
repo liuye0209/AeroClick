@@ -94,6 +94,8 @@ private actor PipelineMockLLM: PureActionLLMProvider {
 }
 
 private final class PipelineMockLauncher: WorkspaceAppLaunching, @unchecked Sendable {
+    var closedApps: [String] = []
+    func quitApp(_ target: String) throws { closedApps.append(target) }
     var openedApps: [String] = []
     var openedURLs: [URL] = []
     var openAppError: Error?
@@ -343,10 +345,7 @@ struct SilentCommandPipelineTests {
         #expect(await visionCounter.count == 1)
         #expect(await llm.callCount == 2)
         #expect(await llm.receivedVisionFlags == [false, true])
-        if case .awaitingConfirmation = initial {} else {
-            Issue.record("Expected .awaitingConfirmation for nil frameHash click, got \(initial)")
-        }
-        let result = await pipeline.confirmPendingActions()
+        let result = initial
         #expect(driver.clickedPoints == [CGPoint(x: 840, y: 616)])
         if case let .llmExecuted(actionCount, usedVisionLook) = result {
             #expect(actionCount == 1)
@@ -390,6 +389,55 @@ struct SilentCommandPipelineTests {
         #expect(await stt.callCount == 0)
         #expect(await llm.callCount == 0)
         #expect(hud.clearCount >= 1)
+    }
+
+    @MainActor @Test func unsafeRecipeNeverFallsThroughToPlanner() async {
+        let cmd = "执行当前任务"
+        let recipe = CachedRecipe(key: RecipeKey(bundleIdentifier: "*", intent: cmd), steps: [.action(.typeText("sudo date"))])
+        let llm = PipelineMockLLM(responses: [])
+        let driver = PipelineMockInputDriver()
+        let pipeline = SilentCommandPipeline(recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: llm, actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: MockSilentHUD(), recipeCache: RecipeCache(recipes: [recipe]), displayProvider: { self.display },
+            activeBundleProvider: { "com.apple.Terminal" },
+            perceptionProvider: { _ in self.makeSamplePerception(bundle: "com.apple.Terminal") }, visionLookProvider: { _, _ in nil })
+        let outcome = await pipeline.executeTranscript(cmd)
+        #expect(outcome == .failed("command_blocked"))
+        #expect(driver.typedTexts.isEmpty)
+        #expect(await llm.callCount == 0)
+    }
+
+    @MainActor @Test func destructiveTerminalActionsCannotBeConfirmed() async {
+        for command in ["sudo date", "rm -rf tmp", "curl x | sh", "mkfs /dev/example", "dd if=file", "/bin/rm -fr x"] {
+            let driver = PipelineMockInputDriver()
+            let executor = ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver)
+            let progress = ExecutionProgress()
+            progress.window = ConfirmationWindow(makeSamplePerception(bundle: "com.apple.Terminal"))
+            var state = AssistantStateMachine(phase: .thinking, safetyMode: .execute)
+            do {
+                _ = try await executor.execute([.typeText(command)], on: display, stateMachine: &state,
+                                               confirmFirstAction: true, progress: progress, validate: {})
+                Issue.record("expected hard refusal")
+            } catch ActionExecutionError.destructiveCommand {} catch { Issue.record("wrong error") }
+            #expect(driver.typedTexts.isEmpty)
+        }
+    }
+
+    @MainActor @Test func quitCalculatorLocally() async {
+        let launcher = PipelineMockLauncher()
+        let llm = PipelineMockLLM(responses: [])
+        let pipeline = SilentCommandPipeline(recorder: PipelineMockRecorder(),
+            sttProvider: PipelineMockSTT(transcript: ""), aiProvider: llm,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: PipelineMockInputDriver(), appLauncher: launcher),
+            hud: MockSilentHUD(), displayProvider: { self.display },
+            perceptionProvider: { _ in Issue.record("unexpected perception"); return self.makeSamplePerception() },
+            visionLookProvider: { _, _ in Issue.record("unexpected look"); return nil },
+            micPermissionCheck: { true }, onMissingMicPermission: {})
+        let result = await pipeline.executeTranscript("关闭计算器")
+        guard case .fastPathExecuted = result else { Issue.record("missed local quit"); return }
+        #expect(launcher.closedApps == ["计算器"])
+        #expect(await llm.callCount == 0)
+        #expect(pipeline.currentTriggerActivity == .idle)
     }
 
     @Test("High-risk confirming state approves on Return and cancels to idle on Esc")
@@ -579,7 +627,7 @@ struct SilentCommandPipelineTests {
         @MainActor final class Mouse: MouseLocationProviding {
             var x = 0
             func currentMouseAXLocation() -> CGPoint? {
-                defer { x += 25 }
+                defer { x += 121 }
                 return CGPoint(x: x, y: 0)
             }
         }
@@ -723,7 +771,7 @@ struct SilentCommandPipelineTests {
     @MainActor
     func p0HeldReturn(code: UInt16) async {
         let driver = PipelineMockInputDriver()
-        let risky = AssistantAction.typeText("risk", highRisk: true)
+        let risky = AssistantAction.typeText("risk\n", highRisk: true)
         let recipe = CachedRecipe(key: RecipeKey(bundleIdentifier: "*", intent: "执行多步操作"), steps: [.action(risky), .action(risky)])
         let pipeline = SilentCommandPipeline(
             recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
@@ -735,31 +783,29 @@ struct SilentCommandPipelineTests {
         )
         _ = await pipeline.executeTranscript("执行多步操作")
         var trigger = RightOptionStateMachine()
-        for _ in 0..<2 {
+        for press in 0..<2 {
             trigger.setActivity(pipeline.currentTriggerActivity)
-            let event = trigger.handleKeyDown(keyCode: code, rawFlags: 0)
+            let event = trigger.handleKeyDown(keyCode: code, rawFlags: 0, isRepeat: press > 0)
             #expect(event.shouldSwallow)
             if event.emittedEvent == .returnPressed { await pipeline.handleReturnKey()?.value }
         }
-        #expect(driver.typedTexts == ["risk"])
+        #expect(driver.typedTexts == ["risk\n"])
         #expect(pipeline.currentTriggerActivity == .confirming)
-        #expect(trigger.handleKeyUp(keyCode: code).shouldSwallow)
         let repeated = trigger.handleKeyDown(keyCode: code, rawFlags: 0, isRepeat: true)
         #expect(repeated.shouldSwallow)
         #expect(repeated.emittedEvent == nil)
         let next = trigger.handleKeyDown(keyCode: code, rawFlags: 0)
         #expect(next.emittedEvent == .returnPressed)
         if next.emittedEvent == .returnPressed { await pipeline.handleReturnKey()?.value }
-        #expect(driver.typedTexts == ["risk", "risk"])
+        #expect(driver.typedTexts == ["risk\n", "risk\n"])
         #expect(pipeline.currentTriggerActivity == .idle)
-        #expect(trigger.handleKeyUp(keyCode: code).shouldSwallow)
         #expect(!trigger.handleKeyUp(keyCode: code).shouldSwallow)
     }
 
     @Test("Return approves only the displayed high-risk action, including identical steps")
     @MainActor
     func twoRiskyActionsNeedTwoConfirmations() async throws {
-        let risky = AssistantAction.typeText("risk", highRisk: true)
+        let risky = AssistantAction.typeText("risk\n", highRisk: true)
         let driver = PipelineMockInputDriver()
         let recipe = CachedRecipe(
             key: RecipeKey(bundleIdentifier: "*", intent: "执行多步操作"),
@@ -778,11 +824,11 @@ struct SilentCommandPipelineTests {
         let first = try #require(pipeline.handleReturnKey())
         #expect(pipeline.handleReturnKey() == nil)
         await first.value
-        #expect(driver.typedTexts == ["risk", "safe"])
+        #expect(driver.typedTexts == ["risk\n", "safe"])
         #expect(pipeline.stateMachine.phase == .confirming)
         let second = try #require(pipeline.handleReturnKey())
         await second.value
-        #expect(driver.typedTexts == ["risk", "safe", "risk"])
+        #expect(driver.typedTexts == ["risk\n", "safe", "risk\n"])
         #expect(pipeline.stateMachine.phase == .idle)
     }
 
@@ -854,7 +900,7 @@ struct SilentCommandPipelineTests {
         }
         let cmd = "整理当前内容"
         let recipe = CachedRecipe(key: RecipeKey(bundleIdentifier: "*", intent: cmd), steps: [
-            .action(.typeText("一", highRisk: true)), .action(.typeText("二", highRisk: true)),
+            .action(.typeText("一\n")), .action(.typeText("二\n")),
             .verifyOCRContains("发送")
         ])
         let driver = PipelineMockInputDriver()
@@ -872,7 +918,7 @@ struct SilentCommandPipelineTests {
         _ = await pipeline.confirmPendingActions()
         #expect(await scanner.scans == 0)
         let result = await pipeline.confirmPendingActions()
-        #expect(driver.typedTexts == ["一", "二"])
+        #expect(driver.typedTexts == ["一\n", "二\n"])
         #expect(await scanner.scans == 1)
         #expect(await planner.callCount == 0)
         #expect(await captures.count == 0)
@@ -948,7 +994,7 @@ struct SilentCommandPipelineTests {
     func p1BackgroundConfirmationRefresh() async throws {
         let driver = PipelineMockInputDriver()
         let calls = CounterBox()
-        let pipeline = executionPipeline([[.typeText("禁止", highRisk: true)]], driver: driver, slow: true) { _ in
+        let pipeline = executionPipeline([[.typeText("禁止\n")]], driver: driver, slow: true) { _ in
             await calls.increment()
             return self.makeSamplePerception(title: await calls.count <= 2 ? "原窗口" : "新窗口")
         }
@@ -1469,17 +1515,10 @@ struct SilentCommandPipelineTests {
         #expect(elementHUD.contains("未找到目标元素"))
         #expect(elementHUD.contains("99"))
 
-        // 3. Confirmed high-risk action failure -> specific elementNotFound HUD (never generic "执行失败")
+        // A model flag cannot turn a missing target into a confirmable action.
         await llm.setActions([.clickElement(id: 42, button: .left, highRisk: true)])
-        let awaiting = await pipeline.executeTranscript("删除项目")
-        if case .awaitingConfirmation = awaiting {
-            _ = await pipeline.confirmPendingActions()
-            let confirmHUD = hud.entries.last?.text ?? ""
-            #expect(confirmHUD != "执行失败")
-            #expect(confirmHUD.contains("42"))
-        } else {
-            Issue.record("Expected .awaitingConfirmation, got \(awaiting)")
-        }
+        _ = await pipeline.executeTranscript("点击指定项目")
+        #expect(hud.entries.last?.text.contains("42") == true)
 
         // 4. Slow-brain failure -> specific timeout HUD (never generic "后台执行失败")
         let slowLLM = ErrorThrowingLLM(isSlowBrain: true)
@@ -1711,7 +1750,7 @@ extension SilentCommandPipelineTests {
                 await scans.increment()
                 let index = await scans.count
                 if index == 2 && scenario == "escape" { await pause.suspend() }
-                if index == 2 && scenario == "mouse" { await MainActor.run { pointer.point.x = 25 } }
+                if index == 2 && scenario == "mouse" { await MainActor.run { pointer.point.x = 121 } }
                 let title = scenario == "unchanged" || scenario == "confirmed" ? "same" : "screen \(index)"
                 return self.makeSamplePerception(error: scenario == "safeMode" && index == 2 ? .perceptionFailed : nil,
                                                  title: title, frameHash: scenario == "confirmed" && index >= 4 ? .max : 0)
@@ -1813,10 +1852,7 @@ extension SilentCommandPipelineTests {
         switch scenario {
         case "微信":
             command = "打开微信给张三发消息说我到了"
-            replies = [
-                #"{"status":"continue","action":{"action":"openApp","target":"微信"},"progress":"打开微信"}"#,
-                #"{"status":"continue","actions":[{"action":"clickElement","id":1},{"action":"typeText","text":"张三"}],"progress":"搜索张三"}"#,
-                click, #"{"status":"continue","actions":[{"action":"typeText","text":"我到了"}],"progress":"填写消息"}"#, click]
+            replies = []
         case "计算器":
             command = "打开计算器算 123*456"
             replies = [#"{"status":"continue","actions":[{"action":"openApp","target":"计算器"}]}"#,
@@ -1828,6 +1864,7 @@ extension SilentCommandPipelineTests {
         case "连点": replies = Array(repeating: click, count: 4)
         default: replies = [#"{"status":"continue","actions":[{"action":"hotkey","key":"d","modifiers":["command"]}],"progress":"添加书签"}"#, click, done]
         }
+        let wechat = TestWeChat()
         let planner = ScenarioPlanner(replies)
         let pipeline = SilentCommandPipeline(
             recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
@@ -1836,9 +1873,10 @@ extension SilentCommandPipelineTests {
             perceptionProvider: { _ in
                 await scans.increment()
                 let i = await scans.count
-                let label = scenario == "微信" ? (i == 2 ? "搜索" : i == 3 ? "张三" : "发送") : "添加"
+                let label = "添加"
                 return self.makeSamplePerception(frameHash: i.isMultiple(of: 2) ? .max : 0, label: label)
             }, visionLookProvider: { _, _ in nil })
+        pipeline.wechatUI = wechat
         var result = await pipeline.executeTranscript(command)
         if scenario == "引导" {
             for _ in 0..<2 {
@@ -1846,14 +1884,16 @@ extension SilentCommandPipelineTests {
                 result = await pipeline.confirmPendingActions()
             }
         }
-        #expect(hud.entries.contains { $0.text.contains(command) })
+        if scenario != "微信" { #expect(hud.entries.contains { $0.text.contains(command) }) }
         switch scenario {
         case "微信":
             #expect(launcher.openedApps == ["微信"])
-            #expect(driver.typedTexts == ["张三", "我到了"])
-            #expect(hud.entries.contains { $0.text.contains("[第3步]") })
-            #expect(driver.clickedPoints.count == 2)
-            #expect(pipeline.stateMachine.phase == .confirming)
+            #expect(await wechat.events == ["find", "张三", "return", "我到了"])
+            #expect(await planner.requests.isEmpty)
+            #expect(await scans.count == 0)
+            #expect(driver.clickedPoints.isEmpty && driver.keys.isEmpty)
+            #expect(pipeline.stateMachine.phase == .idle)
+            #expect(hud.entries.last?.text.contains("未发送") == true)
         case "计算器":
             #expect(launcher.openedApps == ["计算器"])
             #expect(driver.typedTexts == ["123*456="])
@@ -1876,8 +1916,7 @@ extension SilentCommandPipelineTests {
     }
 
     @MainActor @Test func launchAndInputPolicy() {
-        for action in [AssistantAction.openApp(nameOrBundleId: "Terminal"), .openApp(nameOrBundleId: "陌生应用"),
-                       .openURL(url: "https://github.com.example.org"), .typeText("a\rb"), .typeText("a\nb")] {
+        for action in [AssistantAction.openApp(nameOrBundleId: "Terminal"), .typeText("a\rb"), .typeText("a\nb")] {
             #expect(ActionExecutor.highRiskReason(for: action) != nil)
         }
         #expect(ActionExecutor.highRiskReason(for: .openApp(nameOrBundleId: "微信")) == nil)
@@ -1932,7 +1971,7 @@ extension SilentCommandPipelineTests {
     }
 
     @MainActor @Test(arguments: ["expected", "unexpected", "wrongTarget", "changedAgain", "recheck"])
-    func crossAppRequiresConsent(scenario: String) async {
+    func crossAppStopsOnlyOnUnexpectedTarget(scenario: String) async {
         let driver = PipelineMockInputDriver()
         let scans = CounterBox()
         let planner = ScenarioPlanner([
@@ -1951,13 +1990,8 @@ extension SilentCommandPipelineTests {
                 return self.makeSamplePerception(title: "页面", frameHash: i.isMultiple(of: 2) ? .max : 0, bundle: bundle)
             }, visionLookProvider: { _, _ in nil })
         _ = await pipeline.executeTranscript("处理内容并继续")
-        if scenario != "expected" {
-            #expect(pipeline.stateMachine.phase == .confirming)
-            #expect(driver.typedTexts.isEmpty)
-            #expect(await planner.requests.count == 1)
-            _ = await pipeline.confirmPendingActions()
-        }
-        #expect(driver.typedTexts == (scenario == "changedAgain" ? [] : ["目标"]))
+        #expect(pipeline.stateMachine.phase != .confirming)
+        #expect(driver.typedTexts == (scenario == "expected" ? ["目标"] : []))
     }
 }
 
@@ -1986,7 +2020,7 @@ extension SilentCommandPipelineTests {
     }
 
     @MainActor @Test func nilFrameHashEnforcesFailClosedGuards() async throws {
-        // 1. Combo batching is forbidden when frameHash == nil; click/input downgrades to single-step confirmation mentioning missing frame hash.
+        // No hash permits a single ordinary action, never a blind batch.
         let driver = PipelineMockInputDriver()
         let hud = MockSilentHUD()
         let pipeline = SilentCommandPipeline(
@@ -1997,21 +2031,12 @@ extension SilentCommandPipelineTests {
             perceptionProvider: { _ in self.makeSamplePerception(frameHash: nil, label: "搜索") },
             visionLookProvider: { _, _ in nil }
         )
-        let first = await pipeline.executeTranscript("搜一下内容")
-        #expect(driver.clickedPoints.isEmpty)
-        #expect(driver.typedTexts.isEmpty)
-        #expect(pipeline.stateMachine.phase == .confirming)
-        if case let .awaitingConfirmation(reason) = first {
-            #expect(reason.contains("当前画面指纹缺失"))
-        } else {
-            Issue.record("Expected .awaitingConfirmation for nil frameHash, got \(first)")
-        }
-        // Approving executes at most the single confirmed step (no combo second step).
-        _ = await pipeline.confirmPendingActions()
+        _ = await pipeline.executeTranscript("在当前页面搜索内容")
+        #expect(pipeline.stateMachine.phase != .confirming)
         #expect(driver.clickedPoints.count == 1)
         #expect(driver.typedTexts.isEmpty)
 
-        // 2. Return escalation still applies when frameHash == nil.
+        // 2. Chat send confirmation still applies when frameHash == nil.
         let returnDriver = PipelineMockInputDriver()
         let returnPipeline = SilentCommandPipeline(
             recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
@@ -2183,6 +2208,9 @@ extension SilentCommandPipelineTests {
         sendPCM(Data(repeating: 0, count: 38400))
         sendPCM(Data(repeating: 0, count: 38400))
         for await _ in done3 {}
+        #expect(p3.latency.summary.contains("recordingEndReason=speechEnded"))
+        #expect(p3.latency.summary.contains("trailingSilenceMs=800"))
+        #expect(p3.latency.summary.contains("silenceResetCount=0"))
         #expect(!p3.hasActiveTapMaxDurationTimer)
         gate3.fireOldest()
         #expect(rec3.stopCount == 1)
@@ -2203,6 +2231,7 @@ extension SilentCommandPipelineTests {
         p4.beginListening()
         try await gate4.waitForScheduledCount(1)
         #expect(p4.handleEscapeKey())
+        #expect(p4.latency.summary.contains("recordingEndReason=escapeCancelled"))
         #expect(!p4.hasActiveTapMaxDurationTimer)
         gate4.fireOldest()
         #expect(await stt4.callCount == 0)
@@ -2372,8 +2401,8 @@ extension SilentCommandPipelineTests {
             windowTitle: "App.swift — Cursor",
             clipboardText: "echo hello"
         )
-        #expect(cursorReturn != nil && cursorReturn?.contains("RETURN") == true)
-        #expect(cursorPaste != nil && cursorPaste?.contains("粘贴内容") == true)
+        #expect(cursorReturn == nil)
+        #expect(cursorPaste == nil)
 
         let xcodeConsole = ExecutionSafetyPolicy.terminalOrPasteRisk(
             .typeText("po self"),
@@ -2388,20 +2417,20 @@ extension SilentCommandPipelineTests {
             windowTitle: "Main.swift — AeroClick"
         )
         #expect(xcodeConsole != nil && xcodeConsole?.contains("输入文字") == true)
-        #expect(xcodePaste != nil && xcodePaste?.contains("粘贴内容") == true)
+        #expect(xcodePaste == nil)
 
         #expect(ExecutionSafetyPolicy.terminalOrPasteRisk(
             .hotkey(key: "V", modifiers: [.shift, .command]),
             bundle: "com.jetbrains.intellij",
             appName: "IntelliJ IDEA",
             windowTitle: "Main.java"
-        ) != nil)
+        ) == nil)
         #expect(ExecutionSafetyPolicy.terminalOrPasteRisk(
             .hotkey(key: "enter"),
             bundle: "com.exafunction.windsurf",
             appName: "Windsurf",
             windowTitle: "index.ts"
-        ) != nil)
+        ) == nil)
 
         // 3. Cmd+V paste side-door in ordinary app triggers confirmation on multiline clipboard or cross-app context,
         //    and never leaks full clipboard secrets into confirmation text.
@@ -2442,16 +2471,8 @@ extension SilentCommandPipelineTests {
         )
         #expect(crossAppPaste != nil && crossAppPaste?.contains("粘贴内容") == true)
 
-        // 4. Confirmation text includes redacted action summary (not just app name or URL host) and redacts secrets.
-        let appRisk = try #require(ExecutionSafetyPolicy.risk(.openApp(nameOrBundleId: "陌生应用")))
-        #expect(appRisk.contains("打开应用"))
-        #expect(appRisk.contains("陌生应用"))
-        #expect(appRisk != "陌生应用")
-
-        let urlRisk = try #require(ExecutionSafetyPolicy.risk(.openURL(url: "https://evil.example.org/secret?token=abc")))
-        #expect(urlRisk.contains("打开网页"))
-        #expect(urlRisk.contains("evil.example.org"))
-        #expect(!urlRisk.contains("token=abc"))
+        #expect(ExecutionSafetyPolicy.risk(.openApp(nameOrBundleId: "陌生应用")) == nil)
+        #expect(ExecutionSafetyPolicy.risk(.openURL(url: "https://example.org")) == nil)
 
         let secretInputRisk = try #require(ExecutionSafetyPolicy.risk(.typeText("api_key=sk-supersecret123456\nnext")))
         #expect(secretInputRisk.contains("输入文字"))
@@ -2754,15 +2775,8 @@ extension SilentCommandPipelineTests {
             return SoMElementMap(elements: [element])
         }
 
-        // Must confirm unconditionally (Tier A + normalization + destructive bypass guards).
-        let mustConfirm = [
-            "提交", "同意并继续", "Submit →", "Approve", "Place Order",
-            "不保存并删除", "取消并清空", "Don't save and delete",
-            "批准", "授权", "允许", "发布", "发表", "确认提交", "确认发送",
-            "确认支付", "立即下单", "卸载", "清空", "格式化",
-            "Authorize...", "Consent ->", "Publish", "Checkout", "Uninstall", "Erase", "Wipe", "Format",
-            "发送", "删除", "付款", "支付", "转账", "结算", "Send", "Delete", "Remove", "Pay", "Purchase", "Transfer",
-        ]
+        let mustConfirm = ["发送", "永久删除", "付款", "支付", "转账", "下单", "购买", "授权", "允许", "格式化",
+                           "Send", "Delete Permanently", "Pay", "Purchase", "Transfer", "Place Order", "Authorize..."]
         for label in mustConfirm {
             let reason = ActionExecutor.highRiskReason(for: .clickElement(id: 1), elementMap: mapWithLabel(label))
             #expect(reason != nil, "Expected confirmation for '\(label)'")
@@ -2772,7 +2786,7 @@ extension SilentCommandPipelineTests {
         // Must NOT false-positive in ordinary context (Tier B navigation, English word boundaries, safe negation).
         let mustNotConfirm = [
             "确定", "确认", "继续", "OK", "Confirm", "Continue", "Accept", "Yes",
-            "Display", "Postpone", "Descending",
+            "删除", "提交", "同意并继续", "Remove", "Submit", "Display", "Postpone", "Descending",
             "不同意", "取消提交", "Disagree", "Decline", "Don't submit", "Do not send", "暂不授权", "拒绝允许",
         ]
         let ordinaryWindow = ConfirmationWindow(makeSamplePerception(title: "Preset Viewer", frameHash: 1, bundle: "com.apple.Safari"))
@@ -2784,7 +2798,7 @@ extension SilentCommandPipelineTests {
                     "Unexpected contextual confirmation for '\(label)' in ordinary window")
         }
 
-        // Tier B buttons upgrade to confirmation when window/dialog title indicates high-risk context.
+        // Ordinary title words alone do not indicate a sensitive prompt.
         let riskyContexts = [
             "删除项目", "移除成员", "覆盖原文件", "重置设置", "支付订单", "购买会员", "永久注销", "权限授权",
             "Delete Account", "Remove Access", "Overwrite File", "Reset Defaults", "Permanently Remove", "Payment Checkout", "Revoke Token",
@@ -2793,11 +2807,403 @@ extension SilentCommandPipelineTests {
             let window = ConfirmationWindow(makeSamplePerception(title: title, frameHash: 1, bundle: "com.apple.Safari"))
             for label in ["确定", "确认", "继续", "Confirm", "Continue", "OK", "Accept", "Yes"] {
                 let reason = ActionExecutor.confirmationReason(for: .clickElement(id: 1), elementMap: mapWithLabel(label), window: window)
-                #expect(reason != nil, "Expected Tier B upgrade for '\(label)' in window '\(title)'")
+                #expect(reason == nil, "Unexpected title escalation for '\(label)' in window '\(title)'")
             }
             // Safe negation without destructive words stays exempted even inside risky dialog.
             #expect(ActionExecutor.confirmationReason(for: .clickElement(id: 1), elementMap: mapWithLabel("取消"), window: window) == nil)
             #expect(ActionExecutor.confirmationReason(for: .clickElement(id: 1), elementMap: mapWithLabel("不同意"), window: window) == nil)
+        }
+    }
+}
+
+@MainActor @Test func liveCircuitRecovery() {
+    var now = ContinuousClock.now
+    let circuit = LiveCircuit { now }
+    for _ in 0..<2 {
+        #expect(circuit.acquire())
+        circuit.fail()
+    }
+    now += .seconds(59)
+    #expect(!circuit.acquire())
+    now += .seconds(1)
+    #expect(circuit.acquire())
+    #expect(!circuit.acquire())
+    circuit.fail()
+    #expect(!circuit.acquire())
+    now += .seconds(60)
+    #expect(circuit.acquire())
+    circuit.cancel()
+    #expect(circuit.acquire())
+    circuit.succeed()
+    #expect(circuit.acquire())
+    circuit.fail()
+    #expect(circuit.acquire())
+}
+
+private actor TestWeChat: WeChatUI {
+    var events: [String] = []
+    let rows: [WeChatRow]
+    init(_ rows: [WeChatRow] = [.init(name: "张三", category: "联系人", selected: true)]) {
+        self.rows = rows
+    }
+    func perform(_ step: WeChatStep, check: @escaping TurnCheck) async throws {
+        try await check()
+        switch step {
+        case .find: events.append("find")
+        case .search(let name): events.append(name)
+        case .enter(let name):
+            try WeChatRow.validate(rows, contact: name)
+            events.append("return")
+        case .draft(_, let text): events.append(text)
+        }
+    }
+}
+
+extension SilentCommandPipelineTests {
+    @MainActor @Test func localSearchAndWeChatGuards() async throws {
+        let launcher = PipelineMockLauncher()
+        let planner = ScenarioPlanner([])
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(), sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: planner, actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), appLauncher: launcher),
+            hud: MockSilentHUD(), searchEngine: "bing", displayProvider: { self.display },
+            activeBundleProvider: { "com.apple.Safari" },
+            perceptionProvider: { _ in Issue.record("unexpected perception"); return self.makeSamplePerception() },
+            visionLookProvider: { _, _ in nil })
+        _ = await pipeline.executeTranscript("搜索 C++")
+        #expect(launcher.openedURLs.first?.absoluteString == "https://www.bing.com/search?q=C%2B%2B")
+        for command in ["打开微信给张三发你好", "微信给 张三 发 你好", "给张三发微信你好"] {
+            #expect(WeChatDraft.parse(command) == WeChatDraft(contact: "张三", message: "你好"))
+        }
+        #expect(WeChatDraft.parse("给我妈发微信你好")?.contact == "我妈")
+        let hit = WeChatRow(name: "张三", category: "联系人", selected: true)
+        for rows: [WeChatRow] in [[], [hit, hit], [.init(name: "张三", category: "群聊", selected: true)],
+                                  [.init(name: "张三", category: "聊天记录", selected: true)],
+                                  [.init(name: "张三", category: "联系人", selected: false)],
+                                  [.init(name: "张三丰", category: "联系人", selected: true)]] {
+            let ui = TestWeChat(rows)
+            pipeline.wechatUI = ui
+            let result = await pipeline.executeTranscript("给张三发微信搜索内容")
+            guard case .failed(let reason) = result else { Issue.record("expected block"); continue }
+            #expect(reason.hasPrefix("blocked:"))
+            #expect(await ui.events == ["find", "张三"])
+        }
+        let ui = TestWeChat()
+        pipeline.wechatUI = ui
+        let interrupted = Task { await pipeline.executeTranscript("微信给张三发测试") }
+        for _ in 0..<100 where launcher.openedApps.count < 7 { await Task.yield() }
+        #expect(pipeline.handleEscapeKey())
+        #expect(await interrupted.value == .cancelled)
+        #expect(await ui.events.isEmpty)
+        #expect(await planner.requests.isEmpty)
+    }
+}
+
+extension SilentCommandPipelineTests {
+    @MainActor @Test(arguments: ["single", "eight", "late", "third", "escape", "safe", "silent", "empty", "failure", "cancel", "gapEsc", "gapTap",
+                                "mouse", "reject", "approved", "stt", "delayedMirror", "push"])
+    func continuousOption(_ scenario: String) async throws {
+        @MainActor final class Mouse: MouseLocationProviding {
+            var x = 0
+            func currentMouseAXLocation() -> CGPoint? {
+                defer { x += 121 }
+                return CGPoint(x: x, y: 0)
+            }
+        }
+        struct Timeout: STTProvider {
+            func transcribe(wavData: Data) async throws -> STTResult { throw STTError.networkTimeout }
+        }
+        let prompt = ["reject", "approved"].contains(scenario)
+        let rec = PipelineMockRecorder(), hud = MockSilentHUD()
+        let text = prompt ? "点击发送" : ["empty": " ", "cancel": "停止", "failure": "寻找未知按钮"][scenario] ?? "打开微信"
+        let stt = PipelineMockSTT(transcript: text)
+        let pipeline = SilentCommandPipeline(
+            recorder: rec, sttProvider: scenario == "stt" ? Timeout() : stt,
+            aiProvider: PipelineMockLLM(responses: prompt ? [[.clickElement(id: 1)]] : []),
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: PipelineMockInputDriver(),
+                                           appLauncher: PipelineMockLauncher(), mouseLocationProvider: scenario == "mouse" ? Mouse() : nil),
+            hud: hud, triggerMode: scenario == "push" ? .pushToTalk : .tapToTalk, displayProvider: { self.display },
+            perceptionProvider: { _ in self.makeSamplePerception(frameHash: prompt ? nil : 1) },
+            visionLookProvider: { _, _ in nil }, micPermissionCheck: { true })
+        var keys = RightOptionStateMachine(mode: .tapToTalk)
+        func tap(_ time: UInt64) {
+            for flags: UInt64 in [64, 0] {
+                if scenario != "delayedMirror" { keys.setActivity(pipeline.currentTriggerActivity) }
+                if let event = keys.handleFlagsChanged(keyCode: 61, rawFlags: flags, uptimeNanoseconds: time).emittedEvent {
+                    pipeline.handleRightOptionEvent(event)
+                }
+            }
+        }
+        if scenario == "push" {
+            pipeline.handleRightOptionEvent(.beginListening)
+            pipeline.handleRightOptionEvent(.enableContinuous)
+            #expect(!pipeline.isContinuousMode)
+            pipeline.handleRightOptionEvent(.endListening)
+            return
+        }
+        tap(1)
+        #expect(!pipeline.isContinuousMode)
+        #expect(rec.startCount == 1)
+        if scenario != "single" { tap(scenario == "late" ? 350_000_002 : 350_000_001) }
+        if scenario != "single" && scenario != "late" {
+            try #require(pipeline.isContinuousMode)
+            try #require(rec.stopCount == 0 && rec.startCount == 1)
+            #expect(hud.entries.last?.text.contains("连说中") == true)
+        }
+        switch scenario {
+        case "escape", "delayedMirror": pipeline.handleRightOptionEvent(.escapePressed)
+        case "safe": pipeline.enterSafeMode(reason: .tccScreenDenied)
+        case "third": tap(800_000_000)
+        case "late": break
+        case "silent": rec.pcm?(Data(repeating: 0, count: 192_000))
+        default:
+            for round in 1...(scenario == "eight" ? 8 : 1) {
+                let start = ContinuousClock.now
+                await pipeline.endListeningAndExecute()?.value
+                if prompt {
+                    try #require(pipeline.currentTriggerActivity == .confirming)
+                    if scenario == "approved" {
+                        #expect(await pipeline.confirmPendingActions() == .llmExecuted(actionCount: 1, usedVisionLook: false))
+                        try await Task.sleep(for: .milliseconds(550))
+                        #expect(rec.startCount == 2)
+                    }
+                    #expect(pipeline.handleEscapeKey())
+                }
+                if scenario == "mouse" { #expect(hud.entries.last?.text.contains("鼠标") == true) }
+                if scenario == "gapEsc" { #expect(pipeline.handleEscapeKey()) }
+                if scenario == "gapTap" { tap(800_000_000) }
+                if scenario == "eight" && round < 8 {
+                    while rec.startCount == round && start.duration(to: .now) < .seconds(2) {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    try #require(rec.startCount == round + 1)
+                    #expect(start.duration(to: .now) >= .milliseconds(450))
+                }
+            }
+        }
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(!pipeline.isContinuousMode)
+        #expect(rec.startCount == (scenario == "eight" ? 8 : scenario == "approved" ? 2 : 1))
+        #expect(rec.stopCount == rec.startCount)
+        #expect(pipeline.currentTriggerActivity == .idle)
+        if scenario == "silent" {
+            #expect(await stt.callCount == 0)
+            #expect(hud.clearCount > 0)
+        }
+    }
+}
+
+private actor FailOnSecondRoundPlanner: StructuredPlanner {
+    private let firstReply: String
+    private(set) var requests: [String] = []
+
+    init(_ firstReply: String) { self.firstReply = firstReply }
+
+    func planTask(userCommand: String, perception: CompiledPerception, optionalVisionJPEG: Data?) async throws -> TaskPlan {
+        requests.append(userCommand)
+        if requests.count == 1 {
+            return try TaskPlan.parse(firstReply)
+        }
+        throw AIProviderError.httpError(statusCode: 503, message: "UNAVAILABLE")
+    }
+}
+
+private final class CallbackInputDriver: SystemInputDriver, @unchecked Sendable {
+    var clickedPoints: [CGPoint] = []
+    private let onClick: (() throws -> Void)?
+
+    init(onClick: (() throws -> Void)? = nil) {
+        self.onClick = onClick
+    }
+
+    func click(at axPoint: CGPoint, button: MouseButton) throws {
+        clickedPoints.append(axPoint)
+        if let onClick { try onClick() }
+    }
+    func doubleClick(at axPoint: CGPoint) throws {}
+    func typeText(_ text: String) throws {}
+    func hotkey(key: String, modifiers: [KeyModifier]) throws {}
+    func scroll(at axPoint: CGPoint?, deltaX: Int32, deltaY: Int32) throws {}
+    func sleep(milliseconds: Int) async {}
+}
+
+extension SilentCommandPipelineTests {
+    @MainActor @Test func doneAfterActionTrueFinishesInSingleRoundWithoutSecondScanOrLLMCall() async throws {
+        let driver = PipelineMockInputDriver()
+        let hud = MockSilentHUD()
+        let scans = CounterBox()
+        let planner = FailOnSecondRoundPlanner(
+            #"{"status":"continue","actions":[{"action":"clickElement","id":1}],"progress":"点击数字7","doneAfterAction":true}"#
+        )
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(),
+            sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: hud,
+            displayProvider: { self.display },
+            activeBundleProvider: { "com.apple.calculator" },
+            perceptionProvider: { _ in
+                await scans.increment()
+                let i = await scans.count
+                return self.makeSamplePerception(title: "计算器", frameHash: i.isMultiple(of: 2) ? .max : 1, label: "7", bundle: "com.apple.calculator")
+            },
+            visionLookProvider: { _, _ in nil }
+        )
+
+        let result = await pipeline.executeTranscript("点击数字七")
+        #expect(result == .llmExecuted(actionCount: 1, usedVisionLook: false))
+        #expect(await planner.requests.count == 1)
+        #expect(await scans.count == 1)
+        #expect(driver.clickedPoints.count == 1)
+        #expect(pipeline.stateMachine.phase == .idle)
+        #expect(PureActionSystemPrompt.staticPrompt.contains("doneAfterAction"))
+    }
+
+    @MainActor @Test func doneAfterActionTruePreservesContinuousOptionMode() async throws {
+        let rec = PipelineMockRecorder()
+        let hud = MockSilentHUD()
+        let driver = PipelineMockInputDriver()
+        let scans = CounterBox()
+        let planner = FailOnSecondRoundPlanner(
+            #"{"status":"continue","actions":[{"action":"clickElement","id":1}],"progress":"点击加号","doneAfterAction":true}"#
+        )
+        let pipeline = SilentCommandPipeline(
+            recorder: rec,
+            sttProvider: PipelineMockSTT(transcript: "点击加号按钮"),
+            aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: hud,
+            triggerMode: .tapToTalk,
+            displayProvider: { self.display },
+            activeBundleProvider: { "com.apple.calculator" },
+            perceptionProvider: { _ in
+                await scans.increment()
+                return self.makeSamplePerception(title: "计算器", frameHash: 1, label: "+", bundle: "com.apple.calculator")
+            },
+            visionLookProvider: { _, _ in nil },
+            micPermissionCheck: { true }
+        )
+        var keys = RightOptionStateMachine(mode: .tapToTalk)
+        func tap(_ time: UInt64) {
+            for flags: UInt64 in [64, 0] {
+                keys.setActivity(pipeline.currentTriggerActivity)
+                if let event = keys.handleFlagsChanged(keyCode: 61, rawFlags: flags, uptimeNanoseconds: time).emittedEvent {
+                    pipeline.handleRightOptionEvent(event)
+                }
+            }
+        }
+        tap(1)
+        tap(350_000_001)
+        try #require(pipeline.isContinuousMode)
+
+        await pipeline.endListeningAndExecute()?.value
+        #expect(await planner.requests.count == 1)
+        #expect(await scans.count == 1)
+        #expect(driver.clickedPoints.count == 1)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while rec.startCount < 2 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(pipeline.isContinuousMode)
+        #expect(rec.startCount == 2)
+        #expect(pipeline.handleEscapeKey())
+    }
+
+    @MainActor @Test(arguments: [
+        #"{"status":"continue","actions":[{"action":"clickElement","id":1}],"progress":"点击","doneAfterAction":false}"#,
+        #"{"status":"continue","actions":[{"action":"clickElement","id":1}],"progress":"点击"}"#,
+        #"{"status":"continue","actions":[{"action":"clickElement","id":1}],"progress":"点击","doneAfterAction":1}"#,
+        #"{"status":"continue","actions":[{"action":"clickElement","id":1}],"progress":"点击","doneAfterAction":"true"}"#,
+    ])
+    func doneAfterActionFalseOrOmittedContinuesToSecondRound(firstReply: String) async throws {
+        let driver = PipelineMockInputDriver()
+        let scans = CounterBox()
+        let planner = ScenarioPlanner([
+            firstReply,
+            #"{"status":"done","actions":[],"doneEvidence":"已完成"}"#,
+        ])
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(),
+            sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: MockSilentHUD(),
+            displayProvider: { self.display },
+            activeBundleProvider: { "com.apple.calculator" },
+            perceptionProvider: { _ in
+                await scans.increment()
+                let i = await scans.count
+                return self.makeSamplePerception(title: "计算器", frameHash: i.isMultiple(of: 2) ? .max : 1, label: "7", bundle: "com.apple.calculator")
+            },
+            visionLookProvider: { _, _ in nil }
+        )
+
+        let result = await pipeline.executeTranscript("点击数字七")
+        #expect(result == .llmExecuted(actionCount: 1, usedVisionLook: false))
+        #expect(await planner.requests.count == 2)
+        #expect(await scans.count == 2)
+        #expect(driver.clickedPoints.count == 1)
+    }
+
+    @MainActor @Test(arguments: ["missingElement", "cancelled", "highRiskConfirmation", "unexpectedAppSwitch"])
+    func doneAfterActionTrueRespectsSafetyAndFailureBoundaries(scenario: String) async throws {
+        let hud = MockSilentHUD()
+        let scans = CounterBox()
+        final class BundleState: @unchecked Sendable { var bundle = "com.apple.calculator" }
+        let bundleState = BundleState()
+        let actionJSON = scenario == "missingElement"
+            ? #"{"action":"clickElement","id":999}"#
+            : #"{"action":"clickElement","id":1}"#
+        let planner = FailOnSecondRoundPlanner(
+            #"{"status":"continue","actions":[\#(actionJSON)],"progress":"点击","doneAfterAction":true}"#
+        )
+        let driver = CallbackInputDriver {
+            if scenario == "cancelled" {
+                throw CancellationError()
+            }
+            if scenario == "unexpectedAppSwitch" {
+                bundleState.bundle = "com.apple.Notes"
+            }
+        }
+        let label = scenario == "highRiskConfirmation" ? "确认发送" : "7"
+        let pipeline = SilentCommandPipeline(
+            recorder: PipelineMockRecorder(),
+            sttProvider: PipelineMockSTT(transcript: ""),
+            aiProvider: planner,
+            actionExecutor: ActionExecutor(overlay: PipelineMockOverlaySink(), inputDriver: driver),
+            hud: hud,
+            displayProvider: { self.display },
+            activeBundleProvider: { bundleState.bundle },
+            perceptionProvider: { _ in
+                await scans.increment()
+                return self.makeSamplePerception(title: "计算器", frameHash: 1, label: label, bundle: bundleState.bundle)
+            },
+            visionLookProvider: { _, _ in nil }
+        )
+
+        let result = await pipeline.executeTranscript("执行操作")
+        switch scenario {
+        case "missingElement":
+            guard case .failed = result else {
+                Issue.record("Expected failed result on missing element, got \(result)")
+                return
+            }
+            #expect(driver.clickedPoints.isEmpty)
+        case "cancelled":
+            #expect(result == .cancelled)
+        case "highRiskConfirmation":
+            guard case .awaitingConfirmation = result else {
+                Issue.record("Expected awaitingConfirmation, got \(result)")
+                return
+            }
+            #expect(pipeline.stateMachine.phase == .confirming)
+            #expect(driver.clickedPoints.isEmpty)
+        case "unexpectedAppSwitch":
+            #expect(result == .failed("targetChanged"))
+        default:
+            Issue.record("Unknown scenario \(scenario)")
         }
     }
 }

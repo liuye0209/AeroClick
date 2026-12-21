@@ -70,27 +70,25 @@ struct PerceptionCompilerTests {
         #expect(abs(compiled.ocrElapsedMilliseconds - 42.5) < 0.001)
         #expect(compiled.estimatedTokens > 0)
 
-        // Reading order: 设置 (y=157) -> 张三 (y=274) -> 发送 (y=718)
         let elements = compiled.elementMap.elements
         #expect(elements.map(\.id) == [1, 2, 3])
         #expect(elements[0].kind == .btn)
         #expect(elements[0].label == "设置")
         #expect(elements[0].source == .fused)
-        #expect(elements[1].kind == .text)
-        #expect(elements[1].label == "张三")
-        #expect(elements[1].source == .ocr)
-        #expect(elements[2].kind == .btn)
-        #expect(elements[2].label == "发送")
-        #expect(elements[2].source == .fused)
+        #expect(elements[2].kind == .text)
+        #expect(elements[2].label == "张三")
+        #expect(elements[2].source == .ocr)
+        #expect(elements[1].kind == .btn)
+        #expect(elements[1].label == "发送")
+        #expect(elements[1].source == .fused)
 
         // Local map stores exact AX screen centers
         #expect(compiled.elementMap.axCenter(for: 1) == CGPoint(x: 160, y: 157))
-        #expect(compiled.elementMap.axCenter(for: 2) == CGPoint(x: 200, y: 274))
-        #expect(compiled.elementMap.axCenter(for: 3) == CGPoint(x: 905, y: 718))
+        #expect(compiled.elementMap.axCenter(for: 3) == CGPoint(x: 200, y: 274))
+        #expect(compiled.elementMap.axCenter(for: 2) == CGPoint(x: 905, y: 718))
         #expect(compiled.elementMap.axCenter(for: 99) == nil)
 
-        // Manifest format: `[1] btn "设置" | [2] text "张三" | [3] btn "发送"` (no raw coords)
-        #expect(compiled.manifest == #"[1] btn "设置" | [2] text "张三" | [3] btn "发送""#)
+        #expect(compiled.manifest == #"[1] btn "设置" enabled=true layer=main | [2] btn "发送" enabled=true layer=main | [3] text "张三" enabled=true layer=main"#)
         #expect(!compiled.manifest.contains("905"))
         #expect(!compiled.manifest.contains("718"))
     }
@@ -122,7 +120,7 @@ struct PerceptionCompilerTests {
         #expect(compiled.axTimedOutOrUnavailable)
         #expect(compiled.axNodeCount == 0)
         #expect(compiled.fusedElementCount == 2)
-        #expect(compiled.manifest == #"[1] text "Inbox" | [2] text "こんにちは""#)
+        #expect(compiled.manifest == #"[1] text "Inbox" enabled=true layer=main | [2] text "こんにちは" enabled=true layer=main"#)
         #expect(compiled.elementMap.fuzzyFind(text: "inbox")?.id == 1)
         #expect(compiled.elementMap.fuzzyFind(text: "こんにち")?.id == 2)
         #expect(compiled.elementMap.fuzzyFind(text: "missing") == nil)
@@ -246,5 +244,42 @@ struct PerceptionCompilerTests {
             ).clamped(),
             normalizedCenter: centerNorm
         )
+    }
+}
+
+extension PerceptionCompilerTests {
+    @Test func rejectsStandaloneOTPAndRanksChineseSubstring() {
+        #expect(SensitiveContentFilter.isSensitiveText("839201"))
+        #expect(SensitiveContentFilter.isSensitiveText("验证码 AB19XZ"))
+        let words = ["取消操作", "保存文档"]
+        let ranked = ElementRanker.rank(words, intent: "请点击保存按钮") { ("main", true, true, $0, nil) }
+        #expect(ranked.first == "保存文档")
+    }
+
+    @Test func ranksAndPagesSafeElements() throws {
+        let box = CGRect(x: 20, y: 20, width: 60, height: 30)
+        let tools = (0..<448).map { AXRawNode(role: "AXButton", title: "tool\($0)", frame: box.offsetBy(dx: CGFloat($0 % 20) * 65, dy: CGFloat($0 / 20) * 34)) }
+        let root = AXRawNode(role: "AXWindow", frame: display.frame, children: [
+            AXRawNode(role: "AXSecureTextField", title: "hidden", frame: box),
+            AXRawNode(role: "AXTextField", title: "OTP", value: "hidden", frame: box),
+            AXRawNode(role: "AXToolbar", frame: box, children: tools),
+            AXRawNode(role: "AXButton", title: "保存", frame: box),
+            AXRawNode(role: "AXSheet", frame: box, children: [
+                AXRawNode(role: "AXCheckBox", title: "选项", value: "1", frame: box, isEnabled: false)])
+        ])
+        let screen = PerceptionCompiler.compile(appName: "Test", bundleIdentifier: "app", windowTitle: nil,
+            windowAXFrame: display.frame, rawRoot: root, ocrResult: .empty, display: display, windowID: 3, frameHash: 4)
+        #expect(screen.axNodeCount == 450)
+        #expect(screen.manifest.contains("shown=60 total=450 omitted=390 overflowPages=7"))
+        #expect(screen.manifest.contains("value=\"1\" enabled=false layer=sheet"))
+        #expect(screen.elementMap.elements.prefix(2).map(\.label) == ["选项","保存"])
+        let page = try #require(screen.page(2, bundle: "app", window: 3, hash: 4))
+        #expect(page.elementMap.elements.first?.id == 61)
+        #expect(screen.page(2, bundle: "app", window: 2, hash: 4) == nil)
+        #expect(screen.page(2, bundle: "app", window: 3, hash: 5) == nil)
+        #expect(screen.page(2, bundle: "other", window: 3, hash: 4) == nil)
+        #expect(screen.ranked(for: "点击tool447").manifest.contains("\"tool447\""))
+        let plan = try TaskPlan.parse(#"{"status":"continue","actions":[{"action":"listMoreElements","page":2}]}"#)
+        #expect(plan.morePage == 2)
     }
 }

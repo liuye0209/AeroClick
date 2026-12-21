@@ -173,7 +173,10 @@ final class CachedSecretStore: SecretStore, @unchecked Sendable {
         let key = account.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return ResolvedSecret(value: nil, source: .missing) }
         return lock.withLock {
-            if let hit = cache[key] { return hit }
+            if let hit = cache[key] {
+                if TurnLatency.batchStart != nil { TurnLatency.current?.set("secretCacheHit", "true") }
+                return hit
+            }
             let hit: ResolvedSecret
             if let file, key == SecretFileStore.defaultAccount, let value = SecretFileStore.read(account: key, from: file) {
                 hit = ResolvedSecret(value: value, source: .file)

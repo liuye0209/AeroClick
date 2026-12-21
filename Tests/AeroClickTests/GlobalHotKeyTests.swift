@@ -53,7 +53,7 @@ struct GlobalHotKeyTests {
         #expect(!machine.isHoldingTrigger)
     }
 
-    @Test("Combo keyDown, modifier, or mouse click while holding Right Option invalidates hold")
+    @Test("Combo keyDown, or modifier while holding Right Option invalidates hold")
     func comboInputsInvalidateHoldBeforeAndAfterConfirm() {
         // 1. KeyDown before hold confirmation (e.g. Right Option + C)
         var machine1 = RightOptionStateMachine()
@@ -80,19 +80,10 @@ struct GlobalHotKeyTests {
         #expect(shiftAdded.emittedEvent == .cancelHold)
         #expect(machine2.handleFlagsChanged(keyCode: RightOptionStateMachine.rightOptionKeyCode, rawFlags: 0).emittedEvent == nil)
 
-        // 3. Option+Click mouse combo invalidates without swallowing
-        var machine3 = RightOptionStateMachine()
-        let down3 = machine3.handleFlagsChanged(keyCode: RightOptionStateMachine.rightOptionKeyCode, rawFlags: rightOptFlags)
-        _ = machine3.handleHoldTimerFired(token: down3.scheduleHoldTimerToken!)
-
-        let click = machine3.handleMouseDown()
-        #expect(!click.shouldSwallow)
-        #expect(click.emittedEvent == .cancelHold)
-        #expect(machine3.handleFlagsChanged(keyCode: RightOptionStateMachine.rightOptionKeyCode, rawFlags: 0).emittedEvent == nil)
     }
 
-    @Test("Supports virtual keyboard Right Option without device flag and JIS Right Command fallback")
-    func supportsKarabinerAndJISFallback() {
+    @Test("Supports virtual keyboard Right Option without device flag")
+    func supportsVirtualRightOption() {
         // Virtual keyboard sends keyCode == 61 with maskAlternate only (no 0x40 device bit)
         var virtualMachine = RightOptionStateMachine()
         let down = virtualMachine.handleFlagsChanged(
@@ -108,14 +99,9 @@ struct GlobalHotKeyTests {
         )
         #expect(leftConflict.emittedEvent == .cancelHold)
 
-        // JIS fallback to Right Command (keyCode 54)
-        var jisMachine = RightOptionStateMachine(triggerKeyCode: RightOptionStateMachine.rightCommandKeyCode)
-        #expect(jisMachine.displayShortcut == "右 ⌘")
-        let cmdDown = jisMachine.handleFlagsChanged(
-            keyCode: RightOptionStateMachine.rightCommandKeyCode,
-            rawFlags: CGEventFlags.maskCommand.rawValue | RightOptionStateMachine.rightCommandDeviceFlag
-        )
-        #expect(cmdDown.scheduleHoldTimerToken != nil)
+        var other = RightOptionStateMachine(mode: .tapToTalk)
+        #expect(other.handleFlagsChanged(keyCode: 54, rawFlags: CGEventFlags.maskCommand.rawValue) == .passthrough)
+        #expect(other.handleFlagsChanged(keyCode: 54, rawFlags: 0) == .passthrough)
     }
 
     @Test("Intercepts and swallows Esc only when active, and Return only when confirming")

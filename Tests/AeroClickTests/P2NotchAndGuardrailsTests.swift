@@ -198,7 +198,10 @@ struct P2NotchAndGuardrailsTests {
 
         // Transient status auto-dismisses and orders out
         controller.showStatus("✓ 已执行", durationSeconds: 0.04)
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while controller.isVisible && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(!controller.isVisible)
         #expect(spy.orderOutCalls >= 2)
     }
@@ -282,17 +285,17 @@ struct P2NotchAndGuardrailsTests {
         #expect(sampleUntouched.r >= 230)
     }
 
-    // MARK: - 4. Guardrail #3: > 24pt Mouse Movement Pauses Automation
+    // MARK: - 4. Guardrail #3: > 120pt Mouse Movement Pauses Automation
 
-    @Test("ActionExecutor pauses automation when user moves mouse > 24pt and ignores small jitter <= 24pt")
+    @Test("ActionExecutor pauses automation when user moves mouse > 120pt and ignores small jitter <= 120pt")
     @MainActor
-    func mouseMovementGuardPausesAbove24pt() async throws {
-        // Case 1: Movement <= 24pt continues normally
+    func mouseMovementGuardPausesAbove120pt() async throws {
+        // Case 1: Movement <= 120pt continues normally
         let smallMoveMouse = MockMouseLocationProvider(initial: CGPoint(x: 200, y: 200))
         let driver1 = P2MockInputDriver()
         driver1.onAfterClick = { clickedPoint in
-            // Programmatic click moves cursor to clickedPoint, plus 15pt jitter (<= 24pt)
-            smallMoveMouse.location = CGPoint(x: clickedPoint.x + 15, y: clickedPoint.y)
+            // Programmatic click moves cursor to clickedPoint, plus 120pt jitter (<= 120pt)
+            smallMoveMouse.location = CGPoint(x: clickedPoint.x + 120, y: clickedPoint.y)
         }
         let executor1 = ActionExecutor(
             overlay: P2MockOverlaySink(),
@@ -311,12 +314,12 @@ struct P2NotchAndGuardrailsTests {
         #expect(outcome1 == .completed(executedCount: 2, downgradedCount: 0))
         #expect(driver1.clicks.count == 2)
 
-        // Case 2: Physical user mouse movement > 24pt between actions pauses immediately
+        // Case 2: Physical user mouse movement > 120pt between actions pauses immediately
         let largeMoveMouse = MockMouseLocationProvider(initial: CGPoint(x: 200, y: 200))
         let driver2 = P2MockInputDriver()
         driver2.onAfterClick = { clickedPoint in
-            // User yanks mouse 40pt away right after first click
-            largeMoveMouse.location = CGPoint(x: clickedPoint.x + 40, y: clickedPoint.y)
+            // User yanks mouse 121pt away right after first click
+            largeMoveMouse.location = CGPoint(x: clickedPoint.x + 121, y: clickedPoint.y)
         }
         let executor2 = ActionExecutor(
             overlay: P2MockOverlaySink(),
@@ -335,7 +338,7 @@ struct P2NotchAndGuardrailsTests {
         if case let .pausedByUserMouseMovement(executedCount, remaining, distance) = outcome2 {
             #expect(executedCount == 1)
             #expect(remaining.count == 1)
-            #expect(distance > 24.0)
+            #expect(distance > 120.0)
             #expect(sm2.phase == .idle)
             #expect(driver2.clicks.count == 1)
         } else {
@@ -343,13 +346,13 @@ struct P2NotchAndGuardrailsTests {
         }
     }
 
-    @Test("scrollUntilText aborts with .userMouseMoved when user moves cursor > 24pt during settle")
+    @Test("scrollUntilText aborts with .userMouseMoved when user moves cursor > 120pt during settle")
     @MainActor
     func scrollUntilTextAbortsOnUserMouseMovement() async throws {
         let mouse = MockMouseLocationProvider(initial: CGPoint(x: 400, y: 400))
         let driver = P2MockInputDriver()
         driver.onAfterSleep = {
-            mouse.location = CGPoint(x: 450, y: 400) // +50pt > 24pt
+            mouse.location = CGPoint(x: 550, y: 400) // +150pt > 120pt
         }
         let scanner = P2MockOCRScanner()
         let executor = ActionExecutor(

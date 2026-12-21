@@ -107,11 +107,25 @@ public enum VoiceTriggerMode: String, Codable, Sendable {
 }
 
 public struct VoiceConfig: Codable, Sendable, Equatable {
+    public var silenceEndpointMs = 800
     public var sttStrategy: STTStrategy
     public var sttEndpointURL: String
     public var sttModel: String
     public var sttLiveModel: String
     public var enableLiveSTT: Bool
+    public var customVocabulary: [String]?
+    public var mergedVocabulary: [String] {
+        let defaults = GeminiLiveSTTProvider.defaultCustomVocabulary + [
+            "计算器", "书签", "飞书", "钉钉", "QQ", "日历", "提醒事项", "系统设置", "音乐", "网易云音乐",
+            "Edge", "打开", "搜索", "搜一下", "查一下", "切到", "回到", "发微信", "发消息"
+        ]
+        var seen = Set<String>()
+        return ((customVocabulary ?? []) + defaults).compactMap {
+            let word = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !word.isEmpty && seen.insert(word.lowercased()).inserted ? word : nil
+        }
+    }
+
     public var sttLanguage: String
     public var sttAPIKeyEnv: String
     public var sttAPIKey: String?
@@ -121,11 +135,13 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
     public var allowExternalListenURL: Bool
 
     private enum CodingKeys: String, CodingKey {
+        case silenceEndpointMs
         case sttStrategy
         case sttEndpointURL
         case sttModel
         case sttLiveModel
         case enableLiveSTT
+        case customVocabulary
         case sttLanguage
         case sttAPIKeyEnv
         case sttAPIKey
@@ -140,7 +156,7 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
         sttEndpointURL: String,
         sttModel: String,
         sttLiveModel: String = "gemini-transcribe-live-1",
-        enableLiveSTT: Bool = true,
+        enableLiveSTT: Bool = false,
         sttLanguage: String = "zh",
         sttAPIKeyEnv: String,
         sttAPIKey: String? = nil,
@@ -165,11 +181,13 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        silenceEndpointMs = try container.decodeIfPresent(Int.self, forKey: .silenceEndpointMs) ?? 800
         self.sttStrategy = try container.decode(STTStrategy.self, forKey: .sttStrategy)
         self.sttEndpointURL = try container.decode(String.self, forKey: .sttEndpointURL)
         self.sttModel = try container.decode(String.self, forKey: .sttModel)
         self.sttLiveModel = try container.decodeIfPresent(String.self, forKey: .sttLiveModel) ?? "gemini-transcribe-live-1"
-        self.enableLiveSTT = try container.decodeIfPresent(Bool.self, forKey: .enableLiveSTT) ?? true
+        self.enableLiveSTT = try container.decodeIfPresent(Bool.self, forKey: .enableLiveSTT) ?? false
+        customVocabulary = try container.decodeIfPresent([String].self, forKey: .customVocabulary)
         self.sttLanguage = try container.decodeIfPresent(String.self, forKey: .sttLanguage) ?? "zh"
         self.sttAPIKeyEnv = try container.decode(String.self, forKey: .sttAPIKeyEnv)
         self.sttAPIKey = try container.decodeIfPresent(String.self, forKey: .sttAPIKey)
@@ -195,7 +213,29 @@ public struct VoiceConfig: Codable, Sendable, Equatable {
     }
 }
 
+struct PlannerBudget: Sendable {
+    let attempt: Double
+    let total: Double
+
+    init(attempt: Double? = nil, total: Double? = nil) {
+        func valid(_ value: Double?, fallback: Double) -> Double {
+            guard let value, value.isFinite, value > 0 else { return fallback }
+            return min(90, value)
+        }
+        self.total = min(14, valid(total, fallback: 14))
+        self.attempt = min(self.total, 6, valid(attempt, fallback: 6))
+    }
+}
+
 public struct AppConfig: Codable, Sendable, Equatable {
+    public var plannerPerAttemptTimeoutSec: Double?
+    public var plannerTotalTimeoutSec: Double?
+    var plannerBudget: PlannerBudget {
+        PlannerBudget(attempt: plannerPerAttemptTimeoutSec, total: plannerTotalTimeoutSec)
+    }
+    /// google, bing, baidu or a fixed HTTPS template with {query} in its path/query.
+    public var searchEngine: String?
+    public var effectiveSearchEngine: String { searchEngine ?? "google" }
     public var preferSecretsFile: Bool?
     public var interactionMode: ExecutionSafetyMode
     // Gemini is the single-provider mode. Keep legacy overrides intact on disk.
@@ -235,7 +275,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
             ),
             gemini: ProviderEndpointConfig(
                 baseURL: "https://generativelanguage.googleapis.com/v1beta",
-                model: "gemini-4-hydrogen",
+                model: "gemini-helium",
                 apiKeyEnv: "GEMINI_API_KEY"
             ),
             claude: ProviderEndpointConfig(

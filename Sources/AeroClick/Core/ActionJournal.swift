@@ -12,6 +12,7 @@ import Foundation
 
     static func label(_ action: AssistantAction) -> String {
         switch action {
+        case .quitApp: "退出应用"
         case .openApp: "打开应用"
         case .openURL: "打开网页"
         case .typeText: "输入文字"

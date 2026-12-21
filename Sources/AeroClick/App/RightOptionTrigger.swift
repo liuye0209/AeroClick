@@ -16,6 +16,7 @@ public enum TriggerPipelineActivity: Sendable, Equatable {
 /// High-level semantic action emitted from the Right Option event tap to `@MainActor`.
 public enum RightOptionTriggerEvent: Sendable, Equatable {
     case beginListening
+    case enableContinuous
     case endListening
     case cancelHold
     case escapePressed
@@ -52,178 +53,80 @@ public struct RightOptionTransition: Sendable, Equatable {
     }
 }
 
-/// Deterministic, lock-friendly state machine for Right Option Push-to-Talk:
-/// - Hold Right Option (`keyCode == 61` or device flag `0x40`, optional JIS fallback keyCode `54` via UserDefaults)
-///   for `holdConfirmDelayNanoseconds` without pressing other keys/modifiers/mouse -> `.beginListening`.
-/// - Pressing any other key, modifier, or mouse button while holding invalidates the hold (`dirty = true`)
-///   so Option combos (`⌥C`, `⌥Click`, etc.) pass through cleanly without triggering voice.
-/// - Releasing after confirmation -> `.endListening`.
-/// - Active-state (`listening` / `busy` / `confirming`) `Esc` is intercepted and swallowed.
-/// - Confirming-state `Return`/`Enter` (unmodified) is intercepted and swallowed.
+/// Tap starts immediately. A chord cancels the provisional capture. Only push-to-talk uses a timer.
 public struct RightOptionStateMachine: Sendable, Equatable {
     public static let rightOptionKeyCode: UInt16 = 61       // kVK_RightOption
     public static let leftOptionKeyCode: UInt16 = 58        // kVK_Option
-    public static let rightCommandKeyCode: UInt16 = 54      // kVK_RightCommand (JIS fallback)
-    public static let leftCommandKeyCode: UInt16 = 55       // kVK_Command
     public static let escapeKeyCode: UInt16 = 53            // kVK_Escape
     public static let returnKeyCode: UInt16 = 36            // kVK_Return
     public static let keypadEnterKeyCode: UInt16 = 76       // kVK_ANSI_KeypadEnter
 
     public static let rightOptionDeviceFlag: UInt64 = 0x0000_0040   // NX_DEVICERALTKEYMASK
     public static let leftOptionDeviceFlag: UInt64 = 0x0000_0020    // NX_DEVICELALTKEYMASK
-    public static let rightCommandDeviceFlag: UInt64 = 0x0000_0010  // NX_DEVICERCMDKEYMASK
-    public static let leftCommandDeviceFlag: UInt64 = 0x0000_0008   // NX_DEVICELCMDKEYMASK
-
     public static let defaultHoldConfirmNanoseconds: UInt64 = 180_000_000 // 180 ms
-    public static let defaultTapDebounceNanoseconds: UInt64 = 250_000_000 // 250 ms
-    public static let defaultMaxTapHoldNanoseconds: UInt64 = 400_000_000 // 400 ms
-    public static let fallbackKeyCodeDefaultsKey = "aeroclick.fallbackPTTKeyCode"
-
     private let mode: VoiceTriggerMode
-    public let triggerKeyCode: UInt16
-    public let tapDebounceNanoseconds: UInt64
-    public let maxTapHoldNanoseconds: UInt64
+    public let displayShortcut = "右 ⌥"
     public private(set) var activity: TriggerPipelineActivity = .idle
     public private(set) var isHoldingTrigger = false
     public private(set) var isHoldDirty = false
     public private(set) var isHoldConfirmedListening = false
     public private(set) var activeHoldToken: UInt64 = 0
-    public private(set) var pressedAtNanoseconds: UInt64?
-    private var lastTapEmittedUptimeNanoseconds: UInt64?
+    private var firstPress: UInt64?
+    private var doubleTap = false
+    private var continuous = false
     private var downKeys: Set<UInt16> = []
-    private var heldConfirmations: Set<UInt16> = []
 
-    public init(
-        triggerKeyCode: UInt16 = RightOptionStateMachine.rightOptionKeyCode,
-        mode: VoiceTriggerMode = .pushToTalk,
-        tapDebounceNanoseconds: UInt64 = RightOptionStateMachine.defaultTapDebounceNanoseconds,
-        maxTapHoldNanoseconds: UInt64 = RightOptionStateMachine.defaultMaxTapHoldNanoseconds
-    ) {
-        self.mode = mode
-        self.triggerKeyCode = triggerKeyCode
-        self.tapDebounceNanoseconds = tapDebounceNanoseconds
-        self.maxTapHoldNanoseconds = maxTapHoldNanoseconds
-    }
-
-    public static func resolvedTriggerKeyCode(defaults: UserDefaults = .standard) -> UInt16 {
-        let configured = defaults.integer(forKey: fallbackKeyCodeDefaultsKey)
-        if configured == Int(rightCommandKeyCode) {
-            return rightCommandKeyCode
-        }
-        return rightOptionKeyCode
-    }
-
-    public var displayShortcut: String {
-        triggerKeyCode == Self.rightCommandKeyCode ? "右 ⌘" : "右 ⌥"
-    }
-
-    mutating func clearHeldConfirmations() { heldConfirmations.removeAll() }
+    public init(mode: VoiceTriggerMode = .pushToTalk) { self.mode = mode }
 
     public mutating func setActivity(_ newActivity: TriggerPipelineActivity) {
         activity = newActivity
-        if newActivity == .busy || newActivity == .confirming {
-            pressedAtNanoseconds = nil
-        }
-        if newActivity == .idle { clearHeldConfirmations() }
-        if newActivity == .idle && !isHoldingTrigger {
-            isHoldConfirmedListening = false
-        }
+        if activity != .listening { firstPress = nil }
+        if activity == .idle { continuous = false }
     }
 
     public mutating func handleFlagsChanged(
-        keyCode: UInt16,
-        rawFlags: UInt64,
-        uptimeNanoseconds: UInt64 = DispatchTime.now().uptimeNanoseconds
+        keyCode: UInt16, rawFlags: UInt64, uptimeNanoseconds: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) -> RightOptionTransition {
-        let targetDown = isTriggerModifierDown(keyCode: keyCode, rawFlags: rawFlags)
-        let otherModDown = hasDisallowedOtherModifier(keyCode: keyCode, rawFlags: rawFlags)
-        let triggerGroupFlag: UInt64 = (triggerKeyCode == Self.rightCommandKeyCode)
-            ? CGEventFlags.maskCommand.rawValue
-            : CGEventFlags.maskAlternate.rawValue
-
-        if isHoldingTrigger && otherModDown && (rawFlags & triggerGroupFlag) != 0 {
-            return invalidateCurrentHold()
+        guard keyCode == Self.rightOptionKeyCode else {
+            return isHoldingTrigger ? invalidateCurrentHold() : .passthrough
         }
-
-        if targetDown {
-            // In tap-to-talk mode, ignore Right Option presses while busy or waiting for confirmation.
-            if mode == .tapToTalk && (activity == .busy || activity == .confirming) {
-                return .passthrough
-            }
-            // Releasing another modifier must not turn a chord into a fresh tap.
-            if mode == .tapToTalk && !isHoldingTrigger && keyCode != triggerKeyCode { return .passthrough }
-            if otherModDown {
-                if isHoldingTrigger {
-                    return invalidateCurrentHold()
+        let other = CGEventFlags([.maskCommand, .maskShift, .maskControl, .maskSecondaryFn]).rawValue | Self.leftOptionDeviceFlag
+        let down = rawFlags & Self.rightOptionDeviceFlag != 0 ||
+            (rawFlags & CGEventFlags.maskAlternate.rawValue != 0 && rawFlags & Self.leftOptionDeviceFlag == 0)
+        if down {
+            guard !isHoldingTrigger else { return .passthrough }
+            isHoldingTrigger = true
+            isHoldDirty = !downKeys.isEmpty || rawFlags & other != 0
+            activeHoldToken &+= 1
+            if mode == .tapToTalk && !isHoldDirty {
+                // The audio engine may still be starting when the second press arrives.
+                doubleTap = firstPress.map { uptimeNanoseconds &- $0 <= 350_000_000 } ?? false
+                if activity == .idle && !doubleTap {
+                    firstPress = uptimeNanoseconds
+                    isHoldConfirmedListening = true
+                    return RightOptionTransition(emittedEvent: .beginListening)
                 }
-                return .passthrough
+                firstPress = nil
             }
-
-            if !isHoldingTrigger {
-                isHoldingTrigger = true
-                let dirty = mode == .tapToTalk && !downKeys.isEmpty
-                isHoldDirty = dirty
-                pressedAtNanoseconds = (mode == .tapToTalk && !dirty) ? uptimeNanoseconds : nil
-                isHoldConfirmedListening = false
-                activeHoldToken &+= 1
-                return RightOptionTransition(
-                    shouldSwallow: false,
-                    scheduleHoldTimerToken: mode == .pushToTalk ? activeHoldToken : nil,
-                    cancelHoldTimer: false,
-                    emittedEvent: nil
-                )
-            }
-
-            return .passthrough
+            return RightOptionTransition(scheduleHoldTimerToken: mode == .pushToTalk && !isHoldDirty ? activeHoldToken : nil)
         }
-
-        // Trigger modifier is no longer down (or another modifier changed while not holding).
-        guard isHoldingTrigger else {
-            return .passthrough
+        guard isHoldingTrigger else { return .passthrough }
+        defer {
+            isHoldingTrigger = false
+            isHoldDirty = false
+            isHoldConfirmedListening = false
         }
-
-        let wasConfirmed = isHoldConfirmedListening
-        let wasDirty = isHoldDirty
-        let pressedAt = pressedAtNanoseconds
-        isHoldingTrigger = false
-        isHoldDirty = false
-        isHoldConfirmedListening = false
-        pressedAtNanoseconds = nil
-        activeHoldToken &+= 1
-
-        if mode == .tapToTalk, !wasDirty, !otherModDown, keyCode == triggerKeyCode {
-            guard activity == .idle || activity == .listening, let pressedAt else {
-                return .passthrough
-            }
-            let held = uptimeNanoseconds >= pressedAt ? uptimeNanoseconds - pressedAt : 0
-            guard held <= maxTapHoldNanoseconds else {
-                return .passthrough
-            }
-            if let last = lastTapEmittedUptimeNanoseconds,
-               uptimeNanoseconds >= last,
-               uptimeNanoseconds - last < tapDebounceNanoseconds
-            {
-                return .passthrough
-            }
-            lastTapEmittedUptimeNanoseconds = uptimeNanoseconds
-            return RightOptionTransition(emittedEvent: activity == .listening ? .endListening : .beginListening)
+        if mode == .pushToTalk {
+            return RightOptionTransition(cancelHoldTimer: true, emittedEvent: isHoldConfirmedListening ? .endListening : nil)
         }
-
-        if wasConfirmed && !wasDirty {
-            return RightOptionTransition(
-                shouldSwallow: false,
-                scheduleHoldTimerToken: nil,
-                cancelHoldTimer: true,
-                emittedEvent: .endListening
-            )
+        guard !isHoldDirty, rawFlags & other == 0, !isHoldConfirmedListening else { return .passthrough }
+        if doubleTap && (activity == .listening || activity == .idle) {
+            continuous = true
+            return RightOptionTransition(emittedEvent: .enableContinuous)
         }
-
-        return RightOptionTransition(
-            shouldSwallow: false,
-            scheduleHoldTimerToken: nil,
-            cancelHoldTimer: true,
-            emittedEvent: nil
-        )
+        guard activity == .listening || continuous else { return .passthrough }
+        continuous = false
+        return RightOptionTransition(emittedEvent: .endListening)
     }
 
     public mutating func handleHoldTimerFired(token: UInt64) -> RightOptionTransition {
@@ -244,127 +147,30 @@ public struct RightOptionStateMachine: Sendable, Equatable {
     }
 
     mutating func handleKeyDown(keyCode: UInt16, rawFlags: UInt64, isRepeat: Bool) -> RightOptionTransition {
-        if mode == .tapToTalk { downKeys.insert(keyCode) }
-        // Active-state Escape interception takes priority and swallows Escape.
-        if keyCode == Self.escapeKeyCode {
-            clearHeldConfirmations()
-            let isActive = (activity != .idle) || isHoldConfirmedListening
-            if isActive {
-                if isHoldingTrigger {
-                    isHoldDirty = true
-                    isHoldConfirmedListening = false
-                    pressedAtNanoseconds = nil
-                    activeHoldToken &+= 1
-                }
-                return RightOptionTransition(
-                    shouldSwallow: true,
-                    scheduleHoldTimerToken: nil,
-                    cancelHoldTimer: true,
-                    emittedEvent: .escapePressed
-                )
-            }
-            if isHoldingTrigger {
-                return invalidateCurrentHold()
-            }
-            return .passthrough
+        if keyCode == Self.escapeKeyCode && (activity != .idle || isHoldConfirmedListening) {
+            if isHoldingTrigger { _ = invalidateCurrentHold() }
+            return RightOptionTransition(shouldSwallow: true, cancelHoldTimer: true, emittedEvent: .escapePressed)
         }
-
-        // Confirming-state unmodified Return / Keypad Enter interception.
-        if keyCode == Self.returnKeyCode || keyCode == Self.keypadEnterKeyCode {
-            let modifierMask: UInt64 =
-                CGEventFlags.maskCommand.rawValue
-                | CGEventFlags.maskAlternate.rawValue
-                | CGEventFlags.maskControl.rawValue
-                | CGEventFlags.maskShift.rawValue
-            let hasModifiers = (rawFlags & modifierMask) != 0
-            if !hasModifiers && heldConfirmations.contains(keyCode) {
-                if isHoldingTrigger { pressedAtNanoseconds = nil }
-                return .swallowed
-            }
-            if activity == .confirming && !hasModifiers && !isHoldingTrigger {
-                guard !isRepeat else { return .swallowed }
-                heldConfirmations.insert(keyCode)
-                return RightOptionTransition(
-                    shouldSwallow: true,
-                    scheduleHoldTimerToken: nil,
-                    cancelHoldTimer: false,
-                    emittedEvent: .returnPressed
-                )
-            }
+        let modifiers = CGEventFlags([.maskCommand, .maskAlternate, .maskControl, .maskShift]).rawValue
+        if activity == .confirming && !isHoldingTrigger && rawFlags & modifiers == 0 &&
+            (keyCode == Self.returnKeyCode || keyCode == Self.keypadEnterKeyCode) {
+            return isRepeat ? .swallowed : RightOptionTransition(shouldSwallow: true, emittedEvent: .returnPressed)
         }
-
-        // Any non-Escape key pressed while holding Right Option invalidates the PTT hold (combo key).
-        if isHoldingTrigger {
-            return invalidateCurrentHold()
-        }
-
-        return .passthrough
+        downKeys.insert(keyCode)
+        return isHoldingTrigger ? invalidateCurrentHold() : .passthrough
     }
 
     mutating func handleKeyUp(keyCode: UInt16) -> RightOptionTransition {
         downKeys.remove(keyCode)
-        return heldConfirmations.remove(keyCode) == nil ? .passthrough : .swallowed
-    }
-
-    public mutating func handleMouseDown() -> RightOptionTransition {
-        guard isHoldingTrigger else {
-            return .passthrough
-        }
-        return invalidateCurrentHold()
+        return .passthrough
     }
 
     private mutating func invalidateCurrentHold() -> RightOptionTransition {
-        clearHeldConfirmations()
-        let wasConfirmed = isHoldConfirmedListening
+        firstPress = nil
+        let listening = isHoldConfirmedListening
         isHoldDirty = true
         isHoldConfirmedListening = false
-        pressedAtNanoseconds = nil
-        activeHoldToken &+= 1
-        return RightOptionTransition(
-            shouldSwallow: false,
-            scheduleHoldTimerToken: nil,
-            cancelHoldTimer: true,
-            emittedEvent: wasConfirmed ? .cancelHold : nil
-        )
-    }
-
-    private func isTriggerModifierDown(keyCode: UInt16, rawFlags: UInt64) -> Bool {
-        if triggerKeyCode == Self.rightCommandKeyCode {
-            let cmdDown = (rawFlags & CGEventFlags.maskCommand.rawValue) != 0
-            guard cmdDown else { return false }
-            let rightFlag = (rawFlags & Self.rightCommandDeviceFlag) != 0
-            let leftFlag = (rawFlags & Self.leftCommandDeviceFlag) != 0
-            if rightFlag { return true }
-            if keyCode == Self.leftCommandKeyCode || leftFlag { return false }
-            return keyCode == Self.rightCommandKeyCode || isHoldingTrigger
-        }
-
-        // Default: Right Option (keyCode == 61 or device bit 0x40; tolerates virtual keyboards like Karabiner).
-        let optionDown = (rawFlags & CGEventFlags.maskAlternate.rawValue) != 0
-        guard optionDown else { return false }
-        let rightFlag = (rawFlags & Self.rightOptionDeviceFlag) != 0
-        let leftFlag = (rawFlags & Self.leftOptionDeviceFlag) != 0
-        if rightFlag { return true }
-        if keyCode == Self.leftOptionKeyCode || leftFlag { return false }
-        return keyCode == Self.rightOptionKeyCode || isHoldingTrigger
-    }
-
-    private func hasDisallowedOtherModifier(keyCode: UInt16, rawFlags: UInt64) -> Bool {
-        if triggerKeyCode == Self.rightCommandKeyCode {
-            let otherMask: UInt64 =
-                CGEventFlags.maskAlternate.rawValue
-                | CGEventFlags.maskControl.rawValue
-                | CGEventFlags.maskShift.rawValue
-            let leftCmdPressed = (rawFlags & Self.leftCommandDeviceFlag) != 0 || keyCode == Self.leftCommandKeyCode
-            return (rawFlags & otherMask) != 0 || leftCmdPressed
-        }
-
-        let otherMask: UInt64 =
-            CGEventFlags.maskCommand.rawValue
-            | CGEventFlags.maskControl.rawValue
-            | CGEventFlags.maskShift.rawValue
-        let leftOptionPressed = (rawFlags & Self.leftOptionDeviceFlag) != 0 || keyCode == Self.leftOptionKeyCode
-        return (rawFlags & otherMask) != 0 || leftOptionPressed
+        return RightOptionTransition(cancelHoldTimer: true, emittedEvent: listening ? .cancelHold : nil)
     }
 }
 
@@ -397,30 +203,19 @@ public final class RightOptionEventTapController: @unchecked Sendable {
     private let holdConfirmNanoseconds: UInt64
     private let onEvent: @Sendable (RightOptionTriggerEvent) -> Void
     private var tapThread: Thread?
-    private var screenLockObserver: NSObjectProtocol?
 
     public let displayShortcut: String
 
     public init(
-        triggerKeyCode: UInt16 = RightOptionStateMachine.resolvedTriggerKeyCode(),
         mode: VoiceTriggerMode = .pushToTalk,
         holdConfirmNanoseconds: UInt64 = RightOptionStateMachine.defaultHoldConfirmNanoseconds,
         onEvent: @escaping @Sendable (RightOptionTriggerEvent) -> Void
     ) {
-        let machine = RightOptionStateMachine(triggerKeyCode: triggerKeyCode, mode: mode)
+        let machine = RightOptionStateMachine(mode: mode)
         self.displayShortcut = machine.displayShortcut
         self.holdConfirmNanoseconds = holdConfirmNanoseconds
         self.onEvent = onEvent
         self.lock = OSAllocatedUnfairLock(initialState: LockedState(stateMachine: machine))
-        screenLockObserver = DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: nil
-        ) { [weak self] _ in
-            self?.lock.withLock { $0.stateMachine.clearHeldConfirmations() }
-        }
-    }
-
-    deinit {
-        if let screenLockObserver { DistributedNotificationCenter.default().removeObserver(screenLockObserver) }
     }
 
     public var status: RightOptionTapStatus {
@@ -473,7 +268,6 @@ public final class RightOptionEventTapController: @unchecked Sendable {
             state.eventTap = nil
             state.runLoop = nil
             state.pendingTimer = nil
-            state.stateMachine.clearHeldConfirmations()
             state.status = .stopped
             return (t, rl, timer)
         }
@@ -496,10 +290,6 @@ public final class RightOptionEventTapController: @unchecked Sendable {
             (1 << CGEventType.flagsChanged.rawValue)
             | (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
-            | (1 << CGEventType.leftMouseDown.rawValue)
-            | (1 << CGEventType.rightMouseDown.rawValue)
-            | (1 << CGEventType.otherMouseDown.rawValue)
-            | (1 << CGEventType.scrollWheel.rawValue)
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -569,26 +359,15 @@ public final class RightOptionEventTapController: @unchecked Sendable {
         let rawFlags = event.flags.rawValue
         let isRepeat = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
-        let mouseHeld = type == .flagsChanged && [.left, .right, .center].contains { (button: CGMouseButton) in
-            CGEventSource.buttonState(.combinedSessionState, button: button)
-        }
         let (transition, timerToCancel): (RightOptionTransition, DispatchWorkItem?) = lock.withLockUnchecked { state in
             let next: RightOptionTransition
             switch type {
             case .flagsChanged:
-                let nowNs = DispatchTime.now().uptimeNanoseconds
-                let change = state.stateMachine.handleFlagsChanged(
-                    keyCode: keyCode,
-                    rawFlags: rawFlags,
-                    uptimeNanoseconds: nowNs
-                )
-                next = mouseHeld && state.stateMachine.isHoldingTrigger ? state.stateMachine.handleMouseDown() : change
+                next = state.stateMachine.handleFlagsChanged(keyCode: keyCode, rawFlags: rawFlags, uptimeNanoseconds: event.timestamp)
             case .keyDown:
                 next = state.stateMachine.handleKeyDown(keyCode: keyCode, rawFlags: rawFlags, isRepeat: isRepeat)
             case .keyUp:
                 next = state.stateMachine.handleKeyUp(keyCode: keyCode)
-            case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
-                next = state.stateMachine.handleMouseDown()
             default:
                 next = .passthrough
             }

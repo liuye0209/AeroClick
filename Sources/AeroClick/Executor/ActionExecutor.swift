@@ -156,6 +156,8 @@ public enum ActionExecutionError: Error, Sendable, Equatable {
     case elementNotFound(Int)
     case invalidURL(String)
     case appLaunchFailed(String)
+    case quitUnavailable
+    case destructiveCommand
     case safeModeActive(AeroErrorCode)
 }
 
@@ -163,11 +165,14 @@ public enum ActionExecutionError: Error, Sendable, Equatable {
 public protocol WorkspaceAppLaunching: Sendable {
     @discardableResult
     func openApp(nameOrBundleId: String) throws -> String
+    func quitApp(_ target: String) throws
     func openURL(_ url: URL) throws
     func canResolveApp(nameOrBundleId: String) -> Bool
 }
 
 public extension WorkspaceAppLaunching {
+    func quitApp(_ target: String) throws { throw ActionExecutionError.quitUnavailable }
+
     func canResolveApp(nameOrBundleId: String) -> Bool {
         true
     }
@@ -209,6 +214,19 @@ public struct NSWorkspaceAppLauncher: WorkspaceAppLaunching {
             workspace.openApplication(at: appURL, configuration: config, completionHandler: nil)
             return displayName
         }
+    }
+
+    public func quitApp(_ target: String) throws {
+        let alias = AppAliasResolver.resolve(target)
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isTerminated }
+        let matches = apps.filter { app in
+            if !alias.bundleIdentifiers.isEmpty {
+                return alias.bundleIdentifiers.contains { app.bundleIdentifier?.caseInsensitiveCompare($0) == .orderedSame }
+            }
+            return alias.appNames.contains { app.localizedName?.caseInsensitiveCompare($0) == .orderedSame }
+        }
+        guard let app = matches.first(where: { $0.isActive }) ?? matches.first,
+              app.terminate() else { throw ActionExecutionError.quitUnavailable }
     }
 
     private static func resolveTarget(for nameOrBundleId: String) -> ResolvedAppTarget? {
@@ -335,6 +353,7 @@ public struct ActionVerificationResult: Sendable, Equatable {
 
 /// Structured batch action schema executed by `ActionExecutor`.
 public enum AssistantAction: Codable, Sendable, Equatable {
+    case quitApp(String)
     case openApp(nameOrBundleId: String)
     case openURL(url: String)
     case appAdapter(AppAdapterCommand)
@@ -619,6 +638,7 @@ public struct CGEventInputDriver: SystemInputDriver {
 @MainActor
 final class ExecutionProgress {
     var expectedCursor: CGPoint?
+    var fallbackBundle: String?
     var window: ConfirmationWindow?
     var missingFrameHash = false
     var isCrossApp = false
@@ -631,8 +651,8 @@ final class ExecutionProgress {
 /// Safe batch executor that enforces `Guide Only` downgrade and `Authorized Execute` high-risk confirmation gating.
 @MainActor
 public final class ActionExecutor {
-    /// Physical user mouse displacement (> 24pt) immediately pauses automation so the user always wins control.
-    public static let userMouseInterruptThresholdPoints: CGFloat = 24.0
+    /// Physical user mouse displacement (> 120pt) immediately pauses automation so the user always wins control.
+    public static let userMouseInterruptThresholdPoints: CGFloat = 120.0
 
     private let overlay: any OverlayActionSink
     private let inputDriver: any SystemInputDriver
@@ -766,6 +786,16 @@ public final class ActionExecutor {
         appLauncher.canResolveApp(nameOrBundleId: nameOrBundleId)
     }
 
+    // Only LocalFastPath can populate searchURL from a fixed engine template.
+    func openSearch(_ match: FastPathMatch, state: AssistantStateMachine) throws {
+        try Task.checkCancellation()
+        if let reason = state.safeModeReason { throw ActionExecutionError.safeModeActive(reason) }
+        guard state.safetyMode == .execute, let url = match.searchURL else {
+            throw ActionExecutionError.invalidURL("search")
+        }
+        try appLauncher.openURL(url)
+    }
+
     public func openApp(
         nameOrBundleId: String,
         on display: DisplayBounds,
@@ -880,7 +910,7 @@ public final class ActionExecutor {
             }
 
             if let movedDistance = detectUserMouseMovement(from: expectedCursorLocation) {
-                AeroLogger.trigger.warning("Paused scrollUntilText due to user mouse movement (\(movedDistance, privacy: .public)pt > 24pt)")
+                AeroLogger.trigger.warning("Paused scrollUntilText due to user mouse movement (\(movedDistance, privacy: .public)pt > 120pt)")
                 stateMachine.emergencyStop()
                 return .notFound(
                     stepsPerformed: step - 1,
@@ -905,7 +935,7 @@ public final class ActionExecutor {
             }
 
             if let movedDistance = detectUserMouseMovement(from: expectedCursorLocation) {
-                AeroLogger.trigger.warning("Paused scrollUntilText after settle due to user mouse movement (\(movedDistance, privacy: .public)pt > 24pt)")
+                AeroLogger.trigger.warning("Paused scrollUntilText after settle due to user mouse movement (\(movedDistance, privacy: .public)pt > 120pt)")
                 stateMachine.emergencyStop()
                 return .notFound(
                     stepsPerformed: step,
@@ -966,55 +996,10 @@ public final class ActionExecutor {
         elementMap: SoMElementMap = .empty
     ) -> String? {
         if let risk = ExecutionSafetyPolicy.risk(action) { return risk }
-        let summary = ExecutionSafetyPolicy.actionSummary(for: action, elementMap: elementMap)
-        switch action {
-        case .appAdapter(.runShortcut):
-            return "运行快捷指令 · \(summary)"
-        case let .clickElement(id, _, highRisk):
-            if highRisk {
-                return "高危点击 · \(summary)"
-            }
-            if let label = elementMap.element(for: id)?.label,
-               ExecutionSafetyPolicy.isHighRiskButtonLabel(label)
-            {
-                return "高危操作 · \(summary)"
-            }
-            return nil
-        case let .click(_, _, highRisk):
-            return highRisk ? "高危点击 · \(summary)" : nil
-        case let .doubleClick(_, highRisk):
-            return highRisk ? "高危双击 · \(summary)" : nil
-        case let .clickAtPointer(_, _, highRisk):
-            return highRisk ? "高危指针点击 · \(summary)" : nil
-        case let .typeText(_, highRisk):
-            return highRisk ? "高危输入 · \(summary)" : nil
-        case let .hotkey(key, modifiers, highRisk):
-            let normalizedKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let modSet = Set(modifiers)
-            if highRisk {
-                return "高危按键 · \(summary)"
-            }
-            if modSet.contains(.command) {
-                if normalizedKey == "q" {
-                    return "退出应用 · \(summary)"
-                }
-                if normalizedKey == "w" {
-                    return "关闭窗口/标签 · \(summary)"
-                }
-                if normalizedKey == "delete" || normalizedKey == "backspace" || normalizedKey == "forwarddelete" {
-                    return "删除项目 · \(summary)"
-                }
-                if modSet.contains(.option) && (normalizedKey == "esc" || normalizedKey == "escape") {
-                    return "强制退出 · \(summary)"
-                }
-            }
-            return nil
-        case let .shortcut(_, _, _, highRisk):
-            guard highRisk else { return nil }
-            return "高危快捷键 · \(summary)"
-        default:
-            return nil
-        }
+        guard case let .clickElement(id, _, _) = action,
+              let label = elementMap.element(for: id)?.label,
+              ExecutionSafetyPolicy.isHighRiskButtonLabel(label) else { return nil }
+        return "高危操作 · " + ExecutionSafetyPolicy.actionSummary(for: action, elementMap: elementMap)
     }
 
     static func confirmationReason(
@@ -1042,17 +1027,7 @@ public final class ActionExecutor {
                 crossApp: isCrossApp,
                 elementMap: elementMap
             )
-        if missingFrameHash, ExecutionSafetyPolicy.isClickOrInputAction(action) {
-            if let base {
-                return base.contains("当前画面指纹缺失") ? base : "\(base)（当前画面指纹缺失）"
-            }
-            let summary = ExecutionSafetyPolicy.actionSummary(
-                for: action,
-                elementMap: elementMap,
-                clipboardText: clipboardText
-            )
-            return "当前画面指纹缺失 · \(summary)"
-        }
+        if missingFrameHash, let base { return base + "（当前画面指纹缺失）" }
         return base
     }
 
@@ -1106,7 +1081,7 @@ public final class ActionExecutor {
                Self.isAutomatedInputAction(action),
                let movedDistance = detectUserMouseMovement(from: expectedCursorLocation)
             {
-                AeroLogger.trigger.warning("Paused automation due to user mouse movement (\(movedDistance, privacy: .public)pt > 24pt)")
+                AeroLogger.trigger.warning("Paused automation due to user mouse movement (\(movedDistance, privacy: .public)pt > 120pt)")
                 stateMachine.emergencyStop()
                 return .pausedByUserMouseMovement(
                     executedCount: executedCount,
@@ -1124,12 +1099,19 @@ public final class ActionExecutor {
             let clipboardText = ExecutionSafetyPolicy.isPasteAction(action) ? clipboardTextProvider() : nil
             let frontmost = progress.window == nil ? NSWorkspace.shared.frontmostApplication : nil
             if stateMachine.safetyMode == .execute,
+               ExecutionSafetyPolicy.inTerminal(progress.window?.bundle ?? progress.fallbackBundle ?? frontmost?.bundleIdentifier,
+                                                progress.window?.app ?? frontmost?.localizedName, progress.window?.title),
+               ExecutionSafetyPolicy.destructiveCommand(action, clipboard: clipboardText) {
+                stateMachine.resetToIdle()
+                throw ActionExecutionError.destructiveCommand
+            }
+            if stateMachine.safetyMode == .execute,
                !(index == 0 && confirmFirstAction),
                let reason = Self.confirmationReason(
                 for: action,
                 elementMap: currentElementMap,
                 window: progress.window,
-                fallbackBundle: frontmost?.bundleIdentifier,
+                fallbackBundle: progress.fallbackBundle ?? frontmost?.bundleIdentifier,
                 fallbackAppName: frontmost?.localizedName,
                 missingFrameHash: progress.missingFrameHash,
                 isCrossApp: progress.isCrossApp,
@@ -1167,7 +1149,7 @@ public final class ActionExecutor {
             }
             try validate()
             if let movedDistance = stepResult.userMouseMovedDistance {
-                AeroLogger.trigger.warning("Paused automation mid-step due to user mouse movement (\(movedDistance, privacy: .public)pt > 24pt)")
+                AeroLogger.trigger.warning("Paused automation mid-step due to user mouse movement (\(movedDistance, privacy: .public)pt > 120pt)")
                 stateMachine.emergencyStop()
                 let remaining = (index + 1 < actions.count) ? Array(actions[(index + 1)...]) : []
                 return .pausedByUserMouseMovement(
@@ -1201,7 +1183,7 @@ public final class ActionExecutor {
 
     private static func isAutomatedInputAction(_ action: AssistantAction) -> Bool {
         switch action {
-        case .openApp, .openURL, .appAdapter, .clickElement, .click, .doubleClick, .clickAtPointer, .typeText, .hotkey, .shortcut, .scroll, .scrollStep, .scrollUntilText:
+        case .quitApp, .openApp, .openURL, .appAdapter, .clickElement, .click, .doubleClick, .clickAtPointer, .typeText, .hotkey, .shortcut, .scroll, .scrollStep, .scrollUntilText:
             return true
         case .look, .point, .box, .arrow, .caption, .wait:
             return false
@@ -1268,6 +1250,15 @@ public final class ActionExecutor {
         expectedCursorLocation: inout CGPoint?
     ) async throws -> StepResult {
         switch action {
+        case let .quitApp(target):
+            guard safetyMode == .execute else {
+                overlay.showCaption("退出 " + target, anchor: defaultCaptionAnchor(on: display), on: display)
+                return .downgradedResult
+            }
+            try appLauncher.quitApp(target)
+            progress.hasSideEffects = true
+            return .executed
+
         case let .openApp(nameOrBundleId):
             if safetyMode == .guideOnly {
                 overlay.showCaption("Open \(nameOrBundleId)", anchor: defaultCaptionAnchor(on: display), on: display)

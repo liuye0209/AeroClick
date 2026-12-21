@@ -446,3 +446,26 @@ extension AppConfigTests {
         #expect(report.contains("[REDACTED]"))
     }
 }
+
+extension AppConfigTests {
+    @Test func legacySearchAndVocabulary() throws {
+        var root = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(AppConfig.default)) as? [String: Any])
+        root.removeValue(forKey: "searchEngine")
+        var voice = try #require(root["voice"] as? [String: Any])
+        voice.removeValue(forKey: "customVocabulary")
+        root["voice"] = voice
+        var config = try JSONDecoder().decode(AppConfig.self, from: JSONSerialization.data(withJSONObject: root))
+        #expect(config.effectiveSearchEngine == "google")
+        #expect(config.voice.mergedVocabulary.contains("计算器"))
+        config.voice.customVocabulary = [" 测试甲 ", "safari", "测试甲", ""]
+        let words = config.voice.mergedVocabulary
+        #expect(Array(words.prefix(2)) == ["测试甲", "safari"])
+        #expect(Set(words.map { $0.lowercased() }).count == words.count)
+        #expect(["书签", "搜索", "微信", "飞书", "备忘录", "Chrome"].allSatisfy(words.contains))
+        let data = try GeminiTranscribeSTTProvider.buildRequestBody(wavData: Data(), languageCodes: nil, customVocabulary: words)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let gen = try #require(body["generationConfig"] as? [String: Any])
+        let audio = try #require(gen["audioTranscriptionConfig"] as? [String: Any])
+        #expect(audio["customVocabulary"] as? [String] == words)
+    }
+}

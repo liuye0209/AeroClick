@@ -48,8 +48,7 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
 
         let overlay = OverlayPanelController()
         let notchCapsule = NotchCapsuleController()
-        let triggerKeyCode = RightOptionStateMachine.rightOptionKeyCode
-        let triggerDisplay = RightOptionStateMachine(triggerKeyCode: triggerKeyCode).displayShortcut
+        let triggerDisplay = RightOptionStateMachine().displayShortcut
         let menuBar = MenuBarController(
             overlayController: overlay,
             hudFeedback: notchCapsule,
@@ -61,7 +60,6 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
         let recorder = AudioRecorder(config: .default)
         let secrets = AppConfigStore.secretStore(preferSecretsFile: config.preferSecretsFile != false)
         let sttProvider = HybridSTTProvider(config: config.voice, secretStore: secrets, transport: sharedTransport)
-        let liveSTTProvider = sttProvider.makeLiveProvider()
         let sharedGeminiAccount = config.voice.sttAPIKeyEnv == "GEMINI_API_KEY"
             && config.providers.gemini.apiKeyEnv == "GEMINI_API_KEY"
         AeroLogger.trigger.notice(
@@ -90,11 +88,12 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
         let commandPipeline = SilentCommandPipeline(
             recorder: recorder,
             sttProvider: sttProvider,
-            liveSTTProvider: liveSTTProvider,
             aiProvider: aiProvider,
             actionExecutor: actionExecutor,
             hud: notchCapsule,
+            searchEngine: config.effectiveSearchEngine,
             triggerMode: config.voice.triggerMode,
+            silenceEndpointMs: config.voice.silenceEndpointMs,
             safetyMode: config.interactionMode,
             recipeCache: recipeCache,
             recipePersistenceURL: RecipeCacheStore.defaultRecipesURL,
@@ -384,7 +383,7 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
             commandPipeline?.setSafetyMode(mode)
         }
 
-        let trigger = RightOptionEventTapController(triggerKeyCode: triggerKeyCode, mode: config.voice.triggerMode) { [weak commandPipeline, weak overlay] event in
+        let trigger = RightOptionEventTapController(mode: config.voice.triggerMode) { [weak commandPipeline, weak overlay] event in
             Task { @MainActor in
                 commandPipeline?.handleRightOptionEvent(event)
                 if event == .escapePressed {
@@ -403,6 +402,7 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
         self.controlPanelController = controlPanel
         self.rightOptionTrigger = trigger
         self.pipeline = commandPipeline
+        DispatchQueue.global(qos: .userInitiated).async { sttProvider.prewarmSecret() }
 
         let allowExternalListenURL = config.voice.allowExternalListenURL
         urlRouter.allowExternalListenURL = allowExternalListenURL

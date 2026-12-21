@@ -32,10 +32,8 @@ final class MultiStepExecutionCoordinator {
     private var timeout: Task<Void, Never>?
     private(set) var evidence = ""
     private var rechecking = false
+    private var lastWindow: ConfirmationWindow?
     private var expectedBundles: Set<String> = []
-    private var originBundle: String?
-    private var lastObservation: ConfirmationWindow?
-    private var awaitingSwitch: ConfirmationWindow?
 
     var activeElapsedDuration: Duration {
         guard let activeStartedAt else { return accumulatedActiveDuration }
@@ -116,7 +114,7 @@ final class MultiStepExecutionCoordinator {
     private(set) var count = 0
     private(set) var lastActions: [AssistantAction] = []
     private(set) var failureStage = "planningFailed"
-    private var plans = 0
+    private(set) var plans = 0
     private var unchanged = 0
     private var previous: (window: ConfirmationWindow, hash: UInt64)?
     private var history: [AssistantAction] = []
@@ -149,18 +147,6 @@ final class MultiStepExecutionCoordinator {
         guard let previous else { return true }
         guard let hash = screen.frameHash else { return false }
         return ImageHasher.isUnchanged(previous.hash, hash)
-    }
-
-    private func requiringApproval(_ action: AssistantAction) -> AssistantAction {
-        switch action {
-        case let .hotkey(key, modifiers, _) where ["return", "enter", "delete", "forwarddelete"].contains(
-            key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()):
-            return .hotkey(key: key, modifiers: modifiers, highRisk: true)
-        case let .shortcut(shortcut, query, true, _) where shortcut != .find:
-            return .shortcut(shortcut, query: query, submit: true, highRisk: true)
-        default:
-            return action
-        }
     }
 
     private func repeated(_ action: AssistantAction, in screen: CompiledPerception) -> Bool {
@@ -218,7 +204,7 @@ final class MultiStepExecutionCoordinator {
             try validate()
             if isBudgetExhausted { stopDeadline(); return timeoutOutcome }
             let start = ContinuousClock.now
-            let screen = await perceive(display)
+            var screen = await perceive(display).ranked(for: command)
             TurnLatency.current?.record("perceptionMs", since: start)
             try validate()
             if isBudgetExhausted { stopDeadline(); return timeoutOutcome }
@@ -231,20 +217,12 @@ final class MultiStepExecutionCoordinator {
             }
             try checkForeground()
             let window = ConfirmationWindow(screen)
-            if originBundle == nil { originBundle = window.bundle }
-            if let awaitingSwitch {
-                guard awaitingSwitch == window else { stopDeadline(); return .stopped("targetChanged", "确认期间目标已变化") }
-                self.awaitingSwitch = nil
-                previous = nil
-                unchanged = 0
-            } else if let lastObservation, lastObservation.bundle != window.bundle,
-                      !expectedBundles.contains(window.bundle?.lowercased() ?? "") {
-                awaitingSwitch = window
-                let name = String((window.bundle ?? window.app).prefix(60))
-                pauseBudgetForConfirmation()
-                return .confirm([], "已切换到 \(name)（跨应用继续规划与操作），按 ↵ 继续或 Esc 取消", window)
+            if let lastWindow, lastWindow.bundle != window.bundle,
+               !expectedBundles.contains(window.bundle?.lowercased() ?? "") {
+                stopDeadline()
+                return .stopped("targetChanged", "目标应用已变化，已停止")
             }
-            lastObservation = window
+            lastWindow = window
             expectedBundles.removeAll()
             if let previous, !rechecking {
                 guard let hash = screen.frameHash else { stopDeadline(); throw ActionExecutionError.safeModeActive(.perceptionFailed) }
@@ -262,6 +240,22 @@ final class MultiStepExecutionCoordinator {
             try validate()
             if isBudgetExhausted { stopDeadline(); return timeoutOutcome }
             try checkForeground()
+            var page = 1
+            while let requested = plan.morePage {
+                guard plans < Self.maxPlanningRounds else { stopDeadline(); return limit }
+                guard requested == 0 || requested == page + 1,
+                      let next = screen.foregroundPage(page + 1) else {
+                    stopDeadline()
+                    return .stopped("targetChanged", "页面不可用，请重试")
+                }
+                screen = next
+                page += 1
+                plans += 1
+                plan = try await planner.planTask(userCommand: request, perception: screen, optionalVisionJPEG: nil)
+                try validate()
+                if isBudgetExhausted { stopDeadline(); return timeoutOutcome }
+                try checkForeground()
+            }
             if let action = plan.actions.first(where: { if case .look = $0 { true } else { false } }),
                case let .look(roi) = action
             {
@@ -311,13 +305,9 @@ final class MultiStepExecutionCoordinator {
             rechecking = false
             if automate && executor.userMoved(progress) { stopDeadline(); return .paused }
             let proposed = (automate && screen.frameHash != nil) ? plan.actions : Array(plan.actions.prefix(1))
-            let actions = ExecutionSafetyPolicy.batch(proposed, screen: screen).map(requiringApproval)
+            let actions = ExecutionSafetyPolicy.batch(proposed, screen: screen)
             progress.window = window
-            progress.missingFrameHash = (screen.frameHash == nil)
-            progress.isCrossApp = {
-                guard let origin = originBundle, let current = window.bundle else { return false }
-                return origin.caseInsensitiveCompare(current) != .orderedSame
-            }()
+            progress.missingFrameHash = screen.frameHash == nil
             for action in actions {
                 if automate && repeated(action, in: screen) {
                     stopDeadline()
@@ -345,12 +335,24 @@ final class MultiStepExecutionCoordinator {
             try validate()
             if isBudgetExhausted { stopDeadline(); return timeoutOutcome }
             switch outcome {
-            case let .completed(executed, _):
+            case let .completed(executed, downgraded):
                 count += executed
                 guard previous != nil else { stopDeadline(); return .finished }
                 if !automate {
                     pauseBudgetForConfirmation()
                     return .confirm([], step + "，完成后按 ↵", window)
+                }
+                if plan.doneAfterAction,
+                   downgraded == 0,
+                   actions.count == plan.actions.count,
+                   executed == actions.count {
+                    if let bundle = foreground(), bundle != window.bundle,
+                       !expectedBundles.contains(bundle.lowercased()) {
+                        stopDeadline()
+                        return .stopped("targetChanged", "目标应用已变化，已停止")
+                    }
+                    stopDeadline()
+                    return .finished
                 }
             case let .awaitingConfirmation(executed, pending, reason):
                 count += executed

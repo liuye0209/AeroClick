@@ -1,14 +1,6 @@
 import AppKit
 
 enum ExecutionSafetyPolicy {
-    private static let trustedApps: Set<String> = [
-        "com.tencent.xinwechat", "com.google.chrome", "com.apple.safari", "company.thebrowser.browser",
-        "com.apple.finder", "com.apple.notes", "com.apple.systempreferences", "com.apple.ical",
-        "com.apple.reminders", "com.apple.music", "com.apple.calculator", "com.apple.preview", "com.apple.photos"
-    ]
-    private static let sites: Set<String> = [
-        "github.com", "www.google.com", "www.baidu.com", "www.bilibili.com", "www.zhihu.com", "www.youtube.com"
-    ]
     private static let extraTerminalBundleIdentifiers: Set<String> = [
         "co.zeit.hyper",
         "dev.warp.warp",
@@ -44,29 +36,14 @@ enum ExecutionSafetyPolicy {
     private static let sensitiveMarkers: [String] = [
         "sk-", "ghp_", "aiza", "bearer ", "password", "passwd", "secret", "token", "apikey", "api_key"
     ]
-    private static let tierAChineseKeywords: [String] = [
-        "发送", "允许", "删除", "彻底删除", "清空", "销毁", "卸载",
-        "付款", "支付", "转账", "确认付款", "立即支付", "下单", "结算",
-        "提交", "同意", "批准", "授权", "发布", "发表",
-        "确认提交", "确认发送", "确认支付", "立即下单", "格式化",
+    private static let chineseActions = [
+        "付款", "支付", "转账", "下单", "购买", "结算", "永久删除", "彻底删除", "立即删除", "清空废纸篓",
+        "清倒废纸篓", "清空回收站", "格式化", "重置", "发送", "授权", "批准", "允许"
     ]
-    private static let tierAEnglishPhrases: [[String]] = [
-        ["send"], ["allow"], ["delete"], ["remove"], ["erase"], ["uninstall"],
-        ["pay"], ["payment"], ["purchase"], ["transfer"], ["checkout"],
-        ["submit"], ["approve"], ["authorize"], ["agree"], ["consent"],
-        ["publish"], ["place", "order"], ["wipe"], ["format"],
-    ]
-    private static let tierBChineseKeywords: [String] = [
-        "确定", "确认", "继续",
-    ]
-    private static let tierBEnglishPhrases: [[String]] = [
-        ["ok"], ["confirm"], ["continue"], ["accept"], ["yes"],
-    ]
-    private static let highRiskContextChineseKeywords: [String] = [
-        "删除", "移除", "覆盖", "重置", "支付", "购买", "永久", "权限",
-    ]
-    private static let highRiskContextEnglishPhrases: [[String]] = [
-        ["delete"], ["remove"], ["overwrite"], ["reset"], ["permanently"], ["payment"], ["revoke"],
+    private static let englishActions = [
+        ["pay"], ["payment"], ["purchase"], ["buy"], ["transfer"], ["checkout"], ["place", "order"],
+        ["permanently", "delete"], ["delete", "permanently"], ["delete", "immediately"], ["empty", "trash"],
+        ["erase", "disk"], ["format", "disk"], ["reset"], ["send"], ["allow"], ["approve"], ["authorize"]
     ]
     private static let safeNegationChinesePrefixes: [String] = [
         "暂不", "取消", "拒绝", "不",
@@ -74,13 +51,6 @@ enum ExecutionSafetyPolicy {
     private static let safeNegationEnglishPrefixes: [String] = [
         "don't", "do not", "cancel", "disagree", "decline",
     ]
-    private static let destructiveChineseKeywords: [String] = [
-        "删除", "清空", "卸载", "格式化", "覆盖", "永久",
-    ]
-    private static let destructiveEnglishPhrases: [[String]] = [
-        ["delete"], ["erase"], ["wipe"], ["format"], ["uninstall"], ["overwrite"], ["remove"],
-    ]
-
     @MainActor static func expectedBundles(after action: AssistantAction?) -> Set<String> {
         switch action {
         case let .openApp(name):
@@ -91,15 +61,6 @@ enum ExecutionSafetyPolicy {
                   let id = Bundle(url: handler)?.bundleIdentifier else { return [] }
             return [id.lowercased()]
         default: return []
-        }
-    }
-
-    static func isClickOrInputAction(_ action: AssistantAction) -> Bool {
-        switch action {
-        case .clickElement, .click, .doubleClick, .clickAtPointer, .typeText, .hotkey, .shortcut:
-            return true
-        default:
-            return false
         }
     }
 
@@ -241,70 +202,56 @@ enum ExecutionSafetyPolicy {
         let normalized = normalizeButtonLabel(label)
         guard !normalized.isEmpty else { return false }
         let tokens = englishWordTokens(in: normalized)
-        if hasSafeNegationPrefix(normalized) {
-            return containsDestructiveKeyword(normalized: normalized, tokens: tokens)
-        }
-        return tierAChineseKeywords.contains(where: { normalized.contains($0) })
-            || containsEnglishPhrase(tierAEnglishPhrases, in: tokens)
+        guard !hasSafeNegationPrefix(normalized) else { return false }
+        return chineseActions.contains(where: normalized.contains)
+            || containsEnglishPhrase(englishActions, in: tokens)
     }
 
-    static func isTierBButtonLabel(_ label: String) -> Bool {
-        let normalized = normalizeButtonLabel(label)
-        guard !normalized.isEmpty else { return false }
-        let tokens = englishWordTokens(in: normalized)
-        if hasSafeNegationPrefix(normalized) {
-            return containsDestructiveKeyword(normalized: normalized, tokens: tokens)
-        }
-        return tierBChineseKeywords.contains(where: { normalized.contains($0) })
-            || containsEnglishPhrase(tierBEnglishPhrases, in: tokens)
-    }
-
-    static func hasHighRiskWindowContext(_ windowTitle: String?) -> Bool {
-        guard let windowTitle else { return false }
-        let normalized = normalizeButtonLabel(windowTitle)
-        guard !normalized.isEmpty else { return false }
-        let tokens = englishWordTokens(in: normalized)
-        return highRiskContextChineseKeywords.contains(where: { normalized.contains($0) })
-            || containsEnglishPhrase(highRiskContextEnglishPhrases, in: tokens)
-    }
-
-    static func contextualButtonRisk(
-        _ action: AssistantAction,
-        elementMap: SoMElementMap = .empty,
-        windowTitle: String? = nil
-    ) -> String? {
-        guard case let .clickElement(id, _, _) = action,
-              let label = elementMap.element(for: id)?.label,
-              hasHighRiskWindowContext(windowTitle),
-              isTierBButtonLabel(label)
-        else {
-            return nil
-        }
-        let summary = actionSummary(for: action, elementMap: elementMap)
-        return "高危操作 · \(summary)"
+    static func contextualButtonRisk(_ action: AssistantAction, elementMap: SoMElementMap, windowTitle: String?) -> String? {
+        guard case let .clickElement(id, _, _) = action, let element = elementMap.element(for: id),
+              ["确认", "确定", "继续", "ok", "yes", "confirm", "continue", "accept", "删除", "delete"]
+                .contains(normalizeButtonLabel(element.label)),
+              let windowTitle, windowTitle.range(of: #"^(确认永久删除|永久删除文件|清空废纸篓|确认付款|确认转账|确认发送|请求访问|权限请求|confirm payment|permanently delete|empty trash|permission request)"#,
+                    options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+        return "敏感操作 · " + actionSummary(for: action, elementMap: elementMap)
     }
 
     static func risk(_ action: AssistantAction) -> String? {
         switch action {
+        case .appAdapter(.runShortcut):
+            return "运行脚本 · " + actionSummary(for: action)
         case let .openApp(name):
-            let ids = AppAliasResolver.resolve(name).bundleIdentifiers
-            return !ids.isEmpty && ids.allSatisfy { trustedApps.contains($0.lowercased()) }
-                ? nil
-                : "打开未信任应用 · \(actionSummary(for: action))"
-        case let .openURL(raw):
-            guard let url = LocalFastPath.sanitizeWebURL(raw) else { return nil } // Executor rejects invalid URLs.
-            guard url.scheme == "https", url.user == nil, url.password == nil, url.port == nil,
-                  sites.contains(url.host?.lowercased() ?? "")
-            else {
-                return "访问外站 · \(actionSummary(for: action))"
+            let app = AppAliasResolver.resolve(name)
+            if isStandaloneTerminal(bundle: app.bundleIdentifiers.first, appName: app.displayName) ||
+                ["script editor", "脚本编辑器", "com.apple.scripteditor2", "automator", "com.apple.automator"].contains(name.lowercased()) {
+                return "打开命令执行器 · \(actionSummary(for: action))"
             }
+        case let .hotkey(key, modifiers, _) where modifiers.contains(.command) &&
+            (modifiers.contains(.shift) || modifiers.contains(.option)) &&
+            ["delete", "backspace", "forwarddelete"].contains(key.lowercased()):
+            return "永久删除或清空废纸篓"
         case let .typeText(text, _), let .shortcut(_, text?, _, _):
-            if text.contains(where: \.isNewline) {
-                return "输入含换行 · \(actionSummary(for: action))"
-            }
+            if text.contains(where: \.isNewline) { return "输入含换行 · \(actionSummary(for: action))" }
         default: break
         }
         return nil
+    }
+
+    static func inTerminal(_ bundle: String?, _ app: String?, _ title: String?) -> Bool {
+        isStandaloneTerminal(bundle: bundle, appName: app) ||
+            (isIDE(bundle: bundle, appName: app) && hasTerminalTitleOrFocus(windowTitle: title))
+    }
+
+    static func destructiveCommand(_ action: AssistantAction, clipboard: String?) -> Bool {
+        let text: String
+        switch action {
+        case let .typeText(value, _), let .shortcut(_, value?, _, _): text = value
+        default:
+            guard isPasteAction(action), let clipboard else { return false }
+            text = clipboard
+        }
+        let pattern = #"(?i)(?:^|[\s/;&|(])(?:sudo|mkfs(?:\.\w+)?|dd)(?=\s|$|[;&|])|\brm\s+(?=(?:-\S+\s+)*-(?:\w*r|-recursive))(?=(?:-\S+\s+)*-(?:\w*f|-force))|\b(?:curl|wget)\b[^\n]*\|\s*(?:/\w+/)*(?:ba|z|da)?sh\b"#
+        return text.range(of: pattern, options: .regularExpression) != nil
     }
 
     static func terminalRisk(_ action: AssistantAction, bundle: String?) -> String? {
@@ -322,69 +269,27 @@ enum ExecutionSafetyPolicy {
     ) -> String? {
         let summary = actionSummary(for: action, elementMap: elementMap, clipboardText: clipboardText)
 
-        if isStandaloneTerminal(bundle: bundle, appName: appName) {
-            if isPasteAction(action) {
-                return "终端粘贴保护 · \(summary)"
-            }
-            switch action {
-            case .typeText, .shortcut(.paste, _, _, _), .shortcut(_, .some, _, _), .shortcut(_, _, true, _):
-                return "终端输入或提交 · \(summary)"
-            case let .hotkey(key, mods, _):
-                let k = key.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                if ["return", "enter", "v"].contains(k) || mods.isEmpty || mods.contains(.control) {
-                    return "终端按键 · \(summary)"
-                }
-            default: break
-            }
-            return nil
+        let terminal = inTerminal(bundle, appName, windowTitle)
+        let chat = ["com.tencent.xinwechat", "com.apple.ichat", "com.tinyspeck.slackmacgap",
+                    "com.tencent.qq", "com.electron.lark", "com.alibaba.dingtalkmac"].contains(bundle?.lowercased() ?? "")
+        let mail = ["com.apple.mail", "com.microsoft.outlook"].contains(bundle?.lowercased() ?? "")
+        if isPasteAction(action), terminal || clipboardText?.contains(where: \.isNewline) == true || crossApp {
+            return "粘贴保护 · " + summary
         }
-
-        if isIDE(bundle: bundle, appName: appName) {
-            if hasTerminalTitleOrFocus(windowTitle: windowTitle) {
-                if isPasteAction(action) {
-                    return "IDE 集成终端粘贴保护 · \(summary)"
-                }
-                switch action {
-                case .typeText, .shortcut(.paste, _, _, _), .shortcut(_, .some, _, _), .shortcut(_, _, true, _):
-                    return "IDE 集成终端输入 · \(summary)"
-                case let .hotkey(key, mods, _):
-                    let k = key.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                    if ["return", "enter", "v"].contains(k) || mods.isEmpty || mods.contains(.control) {
-                        return "IDE 集成终端按键 · \(summary)"
-                    }
-                default: break
-                }
-            } else {
-                if isPasteAction(action) {
-                    return "IDE 粘贴保护 · \(summary)"
-                }
-                switch action {
-                case let .hotkey(key, _, _):
-                    let k = key.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                    if k == "return" || k == "enter" {
-                        return "IDE 终端提交保护 · \(summary)"
-                    }
-                case .shortcut(_, _, true, _):
-                    return "IDE 终端提交保护 · \(summary)"
-                case let .typeText(text, _), let .shortcut(_, text?, _, _):
-                    if text.contains(where: \.isNewline) {
-                        return "IDE 多行输入保护 · \(summary)"
-                    }
-                default: break
-                }
-            }
+        switch action {
+        case let .hotkey(key, mods, _):
+            let k = key.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            let enter = ["return", "enter"].contains(k)
+            if enter && !mods.contains(.shift) && (chat || (mail && mods.contains(.command))) ||
+                mail && k == "d" && mods.contains(.command) && mods.contains(.shift) { return "发送消息或邮件" }
+            guard terminal && (enter || mods.isEmpty || mods.contains(.control)) else { return nil }
+        case .shortcut(.find, _, _, _) where !terminal: return nil
+        case .shortcut(_, _, true, _) where chat || mail: return "发送消息或邮件"
+        case .typeText, .shortcut(_, .some, _, _), .shortcut(_, _, true, _):
+            guard terminal else { return nil }
+        default: return nil
         }
-
-        if isPasteAction(action) {
-            if clipboardText?.contains(where: \.isNewline) == true {
-                return "多行剪贴板粘贴保护 · \(summary)"
-            }
-            if crossApp {
-                return "跨应用粘贴保护 · \(summary)"
-            }
-        }
-
-        return nil
+        return "终端输入或提交 · " + summary
     }
 
     @MainActor static func batch(_ actions: [AssistantAction], screen: CompiledPerception) -> [AssistantAction] {
@@ -445,11 +350,6 @@ enum ExecutionSafetyPolicy {
             }
         }
         return false
-    }
-
-    private static func containsDestructiveKeyword(normalized: String, tokens: [String]) -> Bool {
-        destructiveChineseKeywords.contains(where: { normalized.contains($0) })
-            || containsEnglishPhrase(destructiveEnglishPhrases, in: tokens)
     }
 
     private static func normalizedToken(_ value: String?) -> String? {
