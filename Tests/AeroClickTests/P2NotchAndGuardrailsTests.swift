@@ -198,7 +198,8 @@ struct P2NotchAndGuardrailsTests {
 
         // Transient status auto-dismisses and orders out
         controller.showStatus("✓ 已执行", durationSeconds: 0.04)
-        let deadline = ContinuousClock.now + .seconds(1)
+        // Allow the MainActor dismissal task to start and resume under CI load.
+        let deadline = ContinuousClock.now + .seconds(5)
         while controller.isVisible && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(10))
         }

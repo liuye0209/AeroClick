@@ -42,7 +42,6 @@ private final class LoopbackHTTPTestServer: @unchecked Sendable {
     private var _stopped = false
     private var _requests: [CapturedRequest] = []
     private let handler: @Sendable (CapturedRequest) -> CannedResponse
-    private let queue = DispatchQueue(label: "aeroclick.test.loopback.server", attributes: .concurrent)
 
     var requests: [CapturedRequest] {
         lock.lock()
@@ -122,7 +121,9 @@ private final class LoopbackHTTPTestServer: @unchecked Sendable {
 
     private func startAcceptLoop() {
         let fd = serverFD
-        queue.async { [weak self] in
+        // Requests are sequential. Keep blocking accept/recv off the shared pool
+        // and handle probes without a second scheduling hop.
+        Thread.detachNewThread { [weak self] in
             while let self, !self.isStopped() {
                 var clientAddr = sockaddr_in()
                 var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -135,9 +136,7 @@ private final class LoopbackHTTPTestServer: @unchecked Sendable {
                     if self.isStopped() { break }
                     continue
                 }
-                self.queue.async {
-                    self.handleClient(clientFD)
-                }
+                self.handleClient(clientFD)
             }
         }
     }
@@ -272,7 +271,7 @@ private actor NeverCalledAppleSTT: STTProvider {
     }
 }
 
-@Suite("Step 3: LocalWhisperProvider & CloudFirst Local Fallback")
+@Suite("Step 3: LocalWhisperProvider & CloudFirst Local Fallback", .serialized)
 struct LocalWhisperProviderTests {
     private let sampleWAV = WAVEncoder.encodePCM16Mono(pcmData: Data(repeating: 0x05, count: 640), sampleRate: 16_000)
 
@@ -347,7 +346,8 @@ struct LocalWhisperProviderTests {
         let provider = try LocalWhisperProvider(
             endpointString: server.baseURLString,
             model: "gemini-transcribe-1",
-            language: "zh"
+            language: "zh",
+            probeTimeoutInterval: 1.0
         )
 
         let healthy = await provider.probeHealth()
@@ -358,7 +358,7 @@ struct LocalWhisperProviderTests {
         #expect(result.provider == .localWhisper)
 
         let requests = server.requests
-        #expect(requests.count == 2)
+        try #require(requests.count == 2)
         #expect(requests[0].method == "GET")
         #expect(requests[0].path == "/models")
         #expect(requests[1].method == "POST")
@@ -393,7 +393,8 @@ struct LocalWhisperProviderTests {
         let provider = try LocalWhisperProvider(
             endpointString: server.baseURLString,
             model: "whisper-1",
-            language: "zh"
+            language: "zh",
+            probeTimeoutInterval: 1.0
         )
 
         #expect(await provider.probeHealth() == false)
@@ -403,6 +404,7 @@ struct LocalWhisperProviderTests {
         }
 
         let paths = server.requests.map(\.path)
+        #expect(paths.contains("/models"))
         #expect(!paths.contains("/should-not-follow"))
     }
 

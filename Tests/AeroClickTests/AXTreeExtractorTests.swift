@@ -125,10 +125,13 @@ struct AXTreeExtractorTests {
         }
         #expect(fastResult == "ok")
 
+        // A delayed timeout task must not race a fixed-duration worker sleep.
+        let releaseWorker = DispatchSemaphore(value: 0)
         let timedOutResult: String? = await AXExtractorRunner.runWithTimeout(timeoutSeconds: 0.05) {
-            Thread.sleep(forTimeInterval: 0.25)
+            _ = releaseWorker.wait(timeout: .now() + 3)
             return "too-late"
         }
+        releaseWorker.signal()
         #expect(timedOutResult == nil)
     }
 

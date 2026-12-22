@@ -8,6 +8,7 @@ actor MockLiveWebSocketTask: LiveWebSocketTasking {
         case error(any Error, delayNanoseconds: UInt64 = 0)
         case hang
         case afterEnd(String)
+        case afterBlockedSend(String)
     }
 
     nonisolated let closeCode: Int? = 1008
@@ -20,6 +21,7 @@ actor MockLiveWebSocketTask: LiveWebSocketTasking {
 
     private let end = AsyncStream<Void>.makeStream()
     private let resumeSend = AsyncStream<Void>.makeStream()
+    private let sendBlocked = AsyncStream<Void>.makeStream()
     private var blockSend: String?
     private(set) var sendingBlocked = false
 
@@ -31,8 +33,10 @@ actor MockLiveWebSocketTask: LiveWebSocketTasking {
     func unblock() { resumeSend.continuation.finish() }
 
     func waitForBlockedSend() async throws {
-        let deadline = ContinuousClock.now + .seconds(1)
-        while !sendingBlocked, ContinuousClock.now < deadline { await Task.yield() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !sendingBlocked, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         try #require(sendingBlocked)
     }
 
@@ -56,6 +60,7 @@ actor MockLiveWebSocketTask: LiveWebSocketTasking {
             if let blockSend, text.contains(blockSend) {
                 self.blockSend = nil
                 sendingBlocked = true
+                sendBlocked.continuation.finish()
                 for await _ in resumeSend.stream {}
                 try Task.checkCancellation()
             }
@@ -86,6 +91,10 @@ actor MockLiveWebSocketTask: LiveWebSocketTasking {
             for await _ in end.stream {}
             try Task.checkCancellation()
             return .string(text)
+        case let .afterBlockedSend(text):
+            for await _ in sendBlocked.stream {}
+            try Task.checkCancellation()
+            return .string(text)
         case .hang:
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { cont in
@@ -103,6 +112,7 @@ actor MockLiveWebSocketTask: LiveWebSocketTasking {
 
     private func markCancelled() {
         cancelCount += 1
+        sendBlocked.continuation.finish()
         end.continuation.finish()
         resumeSend.continuation.finish()
         cancelWaiters()
@@ -482,8 +492,8 @@ struct GeminiLiveSTTProviderTests {
 
 @Test func rejectionInterruptsBlockedAudio() async throws {
     let socket = MockLiveWebSocketTask(receiveSteps: [
-        .message(#"{"setupComplete":{}}"#, delayNanoseconds: 20_000_000),
-        .message("bad", delayNanoseconds: 30_000_000)
+        .message(#"{"setupComplete":{}}"#),
+        .afterBlockedSend("bad")
     ], blockSend: "audio/pcm")
     let session = try await GeminiLiveSTTProvider(
         endpointURL: URL(string: "wss://mock.invalid")!, apiKey: "mock",
