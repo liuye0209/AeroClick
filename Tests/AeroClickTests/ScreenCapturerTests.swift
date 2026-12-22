@@ -117,8 +117,10 @@ struct ScreenCapturerTests {
 
     @Test("Processes captured CGImage into <=1024px JPEG and marks unchanged on duplicate hash")
     func processesCaptureAndDeduplicatesWithDHash() throws {
-        let largeImage = makeTestImage(width: 2048, height: 1024) { x, y in
-            UInt8(((x / 8) * 7 + (y / 8) * 3) % 256)
+        let largeImage = makeTestImage(width: 2048, height: 1024) { (x: Int, y: Int) -> UInt8 in
+            let xPart: Int = (x / 8) * 7
+            let yPart: Int = (y / 8) * 3
+            return UInt8((xPart + yPart) % 256)
         }
 
         let first = try ScreenCapturer.processCapturedImage(
@@ -152,8 +154,10 @@ struct ScreenCapturerTests {
 
     @Test("Zoomed normalized ROI crop extracts sub-region and enforces <=1024px JPEG output")
     func processesZoomedNormalizedROI() throws {
-        let source = makeTestImage(width: 2400, height: 1600) { x, y in
-            UInt8(((x / 4) * 5 + (y / 4) * 3) % 256)
+        let source = makeTestImage(width: 2400, height: 1600) { (x: Int, y: Int) -> UInt8 in
+            let xPart: Int = (x / 4) * 5
+            let yPart: Int = (y / 4) * 3
+            return UInt8((xPart + yPart) % 256)
         }
         // Crop central 50% x 50% region -> 1200x800 pixels -> scaled down to 1024x683
         let roi = NormalizedRect(x: 250, y: 250, width: 500, height: 500)
