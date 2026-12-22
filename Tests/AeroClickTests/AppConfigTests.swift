@@ -11,6 +11,29 @@ struct AppConfigTests {
         return dir
     }
 
+    @Test("Startup creates defaults only when missing and protects invalid configurations")
+    func startupProtectsBrokenConfig() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("config.json")
+        let initial = AppConfigStore.loadForStartup(at: url)
+        #expect(!initial.loadFailed)
+        #expect(initial.config.interactionMode == .execute)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+
+        for contents in ["{", "{}"] {
+            let original = Data(contents.utf8)
+            try original.write(to: url)
+            let startup = AppConfigStore.loadForStartup(at: url)
+            #expect(startup.loadFailed)
+            #expect(startup.config.interactionMode == .guideOnly)
+            #expect(throws: AppConfigError.self) {
+                try AppConfigStore.save(.default, to: url)
+            }
+            #expect(try Data(contentsOf: url) == original)
+        }
+    }
+
     @Test("Default config URL targets ~/.config/aeroclick/config.json")
     func defaultConfigURLUsesAeroClickPath() {
         let path = AppConfigStore.defaultConfigURL.path

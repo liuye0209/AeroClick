@@ -245,7 +245,8 @@ public enum DiagnosticReportRedactor: Sendable {
     ]
 
     public static func redact(_ input: String) -> String {
-        var output = input
+        var output = input.replacingOccurrences(of: NSHomeDirectory() + "/", with: "~/")
+            .replacingOccurrences(of: #"/Users/[^/\r\n]+/"#, with: "~/", options: .regularExpression)
         for entry in patterns {
             guard let regex = try? NSRegularExpression(pattern: entry.regex) else { continue }
             let range = NSRange(output.startIndex..<output.endIndex, in: output)
@@ -262,6 +263,13 @@ public enum DiagnosticReportRedactor: Sendable {
 
 /// Builds a compact, redacted plaintext diagnostic report for one-click clipboard copy.
 public enum DiagnosticReportBuilder: Sendable {
+    private static func endpointOrigin(_ raw: String) -> String {
+        guard let url = URLComponents(string: raw), let scheme = url.scheme?.lowercased(),
+              ["https", "http"].contains(scheme), let host = url.percentEncodedHost, !host.isEmpty
+        else { return "[REDACTED]" }
+        return "\(scheme)://\(host)"
+    }
+
     public static func buildReport(
         bundleIdentifier: String,
         bundlePath: String,
@@ -319,10 +327,9 @@ public enum DiagnosticReportBuilder: Sendable {
 
         lines.append("")
         lines.append("--- Audio & 3s Mic Self-Test ---")
-        lines.append("Default Input: \(audioDevice.name) (\(Int(audioDevice.nominalSampleRate)) Hz, \(audioDevice.inputChannelCount) ch, available=\(audioDevice.isAvailable))")
+        lines.append("Default Input: [REDACTED] (\(Int(audioDevice.nominalSampleRate)) Hz, \(audioDevice.inputChannelCount) ch, available=\(audioDevice.isAvailable))")
         if let mic = micResult {
             lines.append("Last Mic Test: code=\(mic.errorCode?.rawValue ?? "OK") peak=\(String(format: "%.1f", mic.peakDBFS)) dBFS rms=\(String(format: "%.1f", mic.rmsDBFS)) dBFS wav=\(mic.wavPath ?? "none")")
-            lines.append("Mic Detail: \(mic.detailMessage)")
         } else {
             lines.append("Last Mic Test: (not run)")
         }
@@ -338,7 +345,7 @@ public enum DiagnosticReportBuilder: Sendable {
         lines.append("")
         lines.append("--- Routing & Config Summary (Redacted) ---")
         lines.append("Interaction Mode: \(config.interactionMode.rawValue)")
-        lines.append("STT Strategy: \(config.voice.sttStrategy.rawValue) | Model: \(config.voice.sttModel) | Endpoint: \(config.voice.sttEndpointURL)")
+        lines.append("STT Strategy: \(config.voice.sttStrategy.rawValue) | Model: \(config.voice.sttModel) | Endpoint: \(endpointOrigin(config.voice.sttEndpointURL))")
         let textModel = switch config.effectiveTextProvider {
         case .openAICompatible: config.providers.openAICompatible.model
         case .gemini: config.providers.gemini.model
@@ -347,7 +354,7 @@ public enum DiagnosticReportBuilder: Sendable {
         }
         lines.append("LLM Provider: \(config.effectiveTextProvider.rawValue) | Text Model: \(textModel)")
         if let dry = dryRunResult {
-            lines.append("Last Dry-Run: stage=\(dry.matchedStage.rawValue) cmd=\"\(dry.command)\" -> \(dry.summary)")
+            lines.append("Last Dry-Run: stage=\(dry.matchedStage.rawValue) chars=\(dry.command.count) status=\(dry.errorCode?.rawValue ?? "OK")")
         }
 
         return DiagnosticReportRedactor.redact(lines.joined(separator: "\n"))

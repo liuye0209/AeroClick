@@ -372,7 +372,7 @@ struct P1HardeningTests {
         """
         let redacted = DiagnosticReportRedactor.redact(raw)
 
-        #expect(redacted.contains("/Users/test/Applications/AeroClick.app"))
+        #expect(redacted.contains("~/Applications/AeroClick.app"))
         #expect(!redacted.contains("gsk_super_secret"))
         #expect(!redacted.contains("sk-proj-secret"))
         #expect(!redacted.contains("gsk_another_secret"))
@@ -398,10 +398,18 @@ struct P1HardeningTests {
         #expect(needsPerception.matchedStage == .requiresPerception)
     }
 
+    @Test("Route logs use only known categories")
+    func routeLogPrivacy() throws {
+        let url = try #require(URL(string: "aeroclick://diag/act?q=PrivateQuery&dryRun=1"))
+        let route = try AeroClickURLParser.parse(url).get()
+        #expect(route.logCategory == "diag/act")
+    }
+
     @Test("DiagnosticReportBuilder emits structured report with zero leaked secrets")
     func diagnosticReportBuilderIsRedacted() {
         var config = AppConfig.default
         config.voice.sttAPIKey = "gsk_must_never_leak_987654321"
+        config.voice.sttEndpointURL = "https://PrivateLogin:PrivatePass@example.org:8443/PrivatePath?x=PrivateQuery#PrivateFragment"
         let report = DiagnosticReportBuilder.buildReport(
             bundleIdentifier: "com.local.aeroclick",
             bundlePath: "/Users/test/Applications/AeroClick.app",
@@ -411,12 +419,20 @@ struct P1HardeningTests {
             pendingRecheckReport: nil,
             safeModeReason: .screenCaptureBlackFrame,
             eventTaps: [],
-            audioDevice: .unavailable,
-            micResult: nil,
+            audioDevice: AudioInputDeviceInfo(deviceID: 1, name: "PrivateHeadset", nominalSampleRate: 48000, inputChannelCount: 1),
+            micResult: MicDiagnosticResult(deviceName: "PrivateHeadset", sampleRateHz: 16000, durationSeconds: 3,
+                peakDBFS: -10, rmsDBFS: -20, wavPath: NSHomeDirectory() + "/Library/Logs/AeroClick/last.wav",
+                errorCode: nil, detailMessage: "PrivateHeadset"),
             screenResult: nil,
-            dryRunResult: nil,
+            dryRunResult: DryRunEvaluationResult(command: "PrivateCmd", matchedStage: .localFastPath,
+                summary: "PrivateSummary", perceptionManifestPreview: nil, errorCode: nil),
             config: config
         )
+        #expect(report.contains("~/Applications/AeroClick.app"))
+        #expect(report.contains("~/Library/Logs/AeroClick/last.wav"))
+        #expect(report.contains("Endpoint: https://example.org\n"))
+        #expect(report.contains("stage=localFastPath chars=10 status=OK"))
+        #expect(!report.contains("Private"))
         #expect(report.contains("AeroClick Diagnostic Report"))
         #expect(report.contains("SCREEN_CAPTURE_BLACK_FRAME"))
         #expect(report.contains("TCC_SCREEN_DENIED"))

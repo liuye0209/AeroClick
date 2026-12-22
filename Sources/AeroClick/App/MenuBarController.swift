@@ -12,6 +12,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private let triggerDisplay: String
     private var stateMachine: AssistantStateMachine
     private var config: AppConfig
+    private let configLoadFailed: Bool
     private var inspectTask: Task<Void, Never>?
     public var onOpenControlPanel: (@MainActor () -> Void)?
     public var onListenRequested: (@MainActor () -> Void)?
@@ -33,12 +34,14 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         hudFeedback: (any SilentHUDFeedback)? = nil,
         triggerDisplay: String = "右 ⌥",
         config: AppConfig,
+        configLoadFailed: Bool = false,
         stateMachine: AssistantStateMachine = AssistantStateMachine()
     ) {
         self.overlayController = overlayController
         self.hudFeedback = hudFeedback ?? overlayController
         self.triggerDisplay = triggerDisplay
         self.config = config
+        self.configLoadFailed = configLoadFailed
         self.stateMachine = stateMachine
         self.stateMachine.setSafetyMode(config.interactionMode)
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -88,7 +91,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         safetyModeItem.target = self
-        menu.addItem(safetyModeItem)
+        if !configLoadFailed { menu.addItem(safetyModeItem) }
 
         annotationModeItem.target = self
         menu.addItem(annotationModeItem)
@@ -167,6 +170,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func toggleSafetyMode() {
+        guard !configLoadFailed else { return }
         stateMachine.toggleSafetyMode()
         config.interactionMode = stateMachine.safetyMode
         onSafetyModeChanged?(stateMachine.safetyMode)
@@ -315,6 +319,10 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func openConfigFolder() {
         let configURL = AppConfigStore.defaultConfigURL
+        if configLoadFailed && !FileManager.default.fileExists(atPath: configURL.path) {
+            NSWorkspace.shared.open(configURL.deletingLastPathComponent())
+            return
+        }
         if !FileManager.default.fileExists(atPath: configURL.path) {
             do {
                 try AppConfigStore.save(config, to: configURL)

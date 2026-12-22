@@ -22,6 +22,14 @@ public enum AeroClickRoute: Sendable, Equatable {
     case panel
     case listen
     case diagnostic(DiagnosticSection, query: String?, dryRun: Bool)
+
+    var logCategory: String {
+        switch self {
+        case .panel: "panel"
+        case .listen: "listen"
+        case let .diagnostic(section, _, _): "diag/\(section.rawValue)"
+        }
+    }
 }
 
 public enum AeroClickURLParseError: Error, Sendable, Equatable {
@@ -130,19 +138,19 @@ public final class AppleEventURLRouter: NSObject {
     public func dispatch(url: URL) -> Bool {
         switch AeroClickURLParser.parse(url) {
         case let .success(route):
-            return dispatch(route: route, rawURL: url.absoluteString)
-        case let .failure(error):
-            Self.logger.error("Rejected URL \(url.absoluteString, privacy: .public): \(String(describing: error), privacy: .public)")
+            return dispatch(route: route)
+        case .failure:
+            Self.logger.error("Rejected URL route")
             return false
         }
     }
 
     @discardableResult
-    public func dispatch(route: AeroClickRoute, rawURL: String? = nil) -> Bool {
+    public func dispatch(route: AeroClickRoute, rawURL _: String? = nil) -> Bool {
         if let onRoute {
             let delivered = deliver(route: route, using: onRoute)
-            if delivered, let rawURL {
-                Self.logger.info("Routed URL \(rawURL, privacy: .public) -> \(String(describing: route), privacy: .public)")
+            if delivered {
+                Self.logger.info("Routed \(route.logCategory, privacy: .public)")
             }
             return delivered
         } else {
@@ -154,7 +162,7 @@ public final class AppleEventURLRouter: NSObject {
     private func deliver(route: AeroClickRoute, using handler: @MainActor (AeroClickRoute) -> Void) -> Bool {
         if route == .listen, !allowExternalListenURL {
             AeroLogger.trigger.warning(
-                "Blocked external URL trigger: aeroclick://listen (disabled by default)"
+                "Blocked external URL trigger: listen (disabled by default)"
             )
             return false
         }

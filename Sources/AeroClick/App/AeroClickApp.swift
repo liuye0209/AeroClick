@@ -30,12 +30,9 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let pendingRecheckReport = PermissionGate.shared.consumeAndVerifyPendingRecheck()
-        let config: AppConfig
-        do {
-            config = try AppConfigStore.loadOrCreateDefault()
-        } catch {
-            Self.logger.error("Failed to load config, falling back to defaults: \(String(describing: error), privacy: .public)")
-            config = .default
+        let (config, configLoadFailed) = AppConfigStore.loadForStartup()
+        if configLoadFailed {
+            Self.logger.error("Configuration unavailable. Locked to guideOnly until restart.")
         }
 
         let recipeCache: RecipeCache
@@ -53,7 +50,8 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
             overlayController: overlay,
             hudFeedback: notchCapsule,
             triggerDisplay: triggerDisplay,
-            config: config
+            config: config,
+            configLoadFailed: configLoadFailed
         )
 
         let sharedTransport = URLSessionHTTPTransport.shared
@@ -154,6 +152,7 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
             pendingRecheckReport: pendingRecheckReport,
             config: config
         )
+        controlPanel.model.configLoadFailed = configLoadFailed
         PermissionGate.shared.onPreparePromptPresentation = { [weak controlPanel] kind in
             controlPanel?.presentForPermissionPrompt(kind)
         }
@@ -431,6 +430,8 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
             controlPanel.showPanel(diagnosticSection: .env)
         } else if let pending = pendingRecheckReport, !pending.allResolved {
             notchCapsule.showStatus("重启后仍有未授权权限，请查看诊断页", durationSeconds: 4.0)
+            controlPanel.showPanel(diagnosticSection: .env)
+        } else if configLoadFailed {
             controlPanel.showPanel(diagnosticSection: .env)
         } else if !tapStarted {
             Self.logger.error("Right Option .defaultTap failed to start (missing Accessibility / Input Monitoring)")

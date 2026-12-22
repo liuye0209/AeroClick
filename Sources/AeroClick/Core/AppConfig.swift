@@ -341,6 +341,16 @@ public enum AppConfigStore: Sendable {
         }
     }
 
+    static func loadForStartup(at url: URL = defaultConfigURL) -> (config: AppConfig, loadFailed: Bool) {
+        do {
+            return (try loadOrCreateDefault(at: url), false)
+        } catch {
+            var fallback = AppConfig.default
+            fallback.interactionMode = .guideOnly
+            return (fallback, true)
+        }
+    }
+
     /// Loads existing user config or writes the default template on first launch.
     @discardableResult
     public static func loadOrCreateDefault(at url: URL = defaultConfigURL) throws -> AppConfig {
@@ -352,6 +362,8 @@ public enum AppConfigStore: Sendable {
     }
 
     public static func save(_ config: AppConfig, to url: URL = defaultConfigURL) throws {
+        // Refuse to replace unreadable or malformed settings, even after a live edit.
+        _ = try load(from: url)
         let directory = url.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

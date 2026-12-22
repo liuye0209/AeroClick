@@ -36,6 +36,7 @@ public final class ControlPanelViewModel {
 
     public var statusMessage: String = "就绪"
     public var copiedReportNotice: String?
+    var configLoadFailed = false
     public var configSnapshot: AppConfig
 
     public init(
@@ -104,6 +105,11 @@ private struct ControlPanelView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            if model.configLoadFailed {
+                Text("配置加载失败，已锁定为仅引导模式。请修复 config.json 后完全退出并重启 AeroClick。")
+                    .foregroundStyle(.red)
+                    .padding(.horizontal)
+            }
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {

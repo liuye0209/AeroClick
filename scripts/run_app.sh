@@ -26,7 +26,11 @@ for arg in "$@"; do
   esac
 done
 
-"${ROOT_DIR}/scripts/build_app.sh" "${BUILD_ARGS[@]}"
+if (( ${#BUILD_ARGS[@]} > 0 )); then
+  "${ROOT_DIR}/scripts/build_app.sh" "${BUILD_ARGS[@]}"
+else
+  "${ROOT_DIR}/scripts/build_app.sh"
+fi
 
 if [[ "$BUILD_ONLY" == true ]]; then
   exit 0
