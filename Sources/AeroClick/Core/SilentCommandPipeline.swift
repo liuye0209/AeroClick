@@ -494,10 +494,10 @@ public final class SilentCommandPipeline {
         let mode = machine.safetyMode
         let reason = machine.safeModeReason
         let turn = activeTurnID
-        func validate() throws {
+        let validate: @MainActor () throws -> Void = {
             try Task.checkCancellation()
-            guard activeTurnID == turn, stateMachine.safetyMode == mode,
-                  stateMachine.safeModeReason == reason else { throw CancellationError() }
+            guard self.activeTurnID == turn, self.stateMachine.safetyMode == mode,
+                  self.stateMachine.safeModeReason == reason else { throw CancellationError() }
         }
         progress.onCompleted = ActionJournal.shared.record
         let outcome = try await actionExecutor.execute(
