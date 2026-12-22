@@ -18,6 +18,14 @@ If you want to contribute, these three open tracks have the highest impact:
    - Move beyond the current manual Right Option `CGEventTap` trigger without violating thermal/power constraints or risking unintended desktop actions.
    - Needs a low-power wake-word or voice-activity front end paired with strict false-wake suppression and fail-closed execution guardrails.
 
+### Where to start
+
+| Issue | Entry point | Related code |
+| --- | --- | --- |
+| [#1 Latency and streaming STT](https://github.com/liuye0209/AeroClick/issues/1) | [SilentCommandPipeline.swift](Sources/AeroClick/Core/SilentCommandPipeline.swift) | [GeminiLiveSTTProvider.swift](Sources/AeroClick/Voice/GeminiLiveSTTProvider.swift), [TurnLatency.swift](Sources/AeroClick/Core/TurnLatency.swift) |
+| [#2 State machine and recovery](https://github.com/liuye0209/AeroClick/issues/2) | [MultiStepExecutionCoordinator.swift](Sources/AeroClick/Core/MultiStepExecutionCoordinator.swift) | [ActionExecutor.swift](Sources/AeroClick/Executor/ActionExecutor.swift), [ExecutionSafetyPolicy.swift](Sources/AeroClick/Executor/ExecutionSafetyPolicy.swift) |
+| [#3 Hands-free triggering](https://github.com/liuye0209/AeroClick/issues/3) | [RightOptionTrigger.swift](Sources/AeroClick/App/RightOptionTrigger.swift) | [AudioRecorder.swift](Sources/AeroClick/Voice/AudioRecorder.swift), [SilenceEndpointDetector.swift](Sources/AeroClick/Voice/SilenceEndpointDetector.swift) |
+
 ## Before Opening a Pull Request
 
 - **Discuss large changes first**: Open an issue or comment on one of the `help wanted` issues before rewriting core pipelines.
