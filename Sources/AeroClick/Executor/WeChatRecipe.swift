@@ -76,31 +76,46 @@ actor WeChatAX: WeChatUI {
         attribute(element, key) as? String
     }
 
+    private func rowsOrChildren(of list: AXUIElement) -> [AXUIElement]? {
+        // Keep AX reads actor-isolated without capturing list in a nil-coalescing autoclosure.
+        if let rows = attribute(list, "AXRows") {
+            return rows as? [AXUIElement]
+        }
+        return attribute(list, "AXChildren") as? [AXUIElement]
+    }
+
     private func verifyResults(_ search: AXUIElement, contact: String) throws {
         var candidates = attribute(search, "AXLinkedUIElements") as? [AXUIElement] ?? []
         if candidates.isEmpty {
             let siblings = attribute(try element(search, "AXParent"), "AXChildren") as? [AXUIElement] ?? []
             guard siblings.count <= 24 else { throw WeChatBlock.ambiguous }
-            candidates = siblings.filter {
-                ["搜索结果", "Search Results"].contains(string($0, "AXDescription") ?? "")
+            for sibling in siblings {
+                if let description = string(sibling, "AXDescription"),
+                   ["搜索结果", "Search Results"].contains(description) {
+                    candidates.append(sibling)
+                }
             }
         }
         guard candidates.count == 1, let list = candidates.first,
               ["AXList", "AXTable", "AXOutline"].contains(string(list, "AXRole") ?? ""),
-              let rows = (attribute(list, "AXRows") ?? attribute(list, "AXChildren")) as? [AXUIElement],
+              let rows = rowsOrChildren(of: list),
               rows.count <= 24 else { throw WeChatBlock.ambiguous }
-        let snapshot = try rows.map { row in
+        var snapshot: [WeChatRow] = []
+        for row in rows {
             try Task.checkCancellation()
             guard let title = string(row, "AXTitle"), !title.isEmpty,
                   let selected = attribute(row, "AXSelected") as? Bool,
                   let category = string(row, "AXDescription") else { throw WeChatBlock.ambiguous }
-            return WeChatRow(name: title, category: category, selected: selected)
+            snapshot.append(WeChatRow(name: title, category: category, selected: selected))
         }
         try WeChatRow.validate(snapshot, contact: contact)
         guard let index = snapshot.firstIndex(where: \.selected),
-              let latest = (attribute(list, "AXRows") ?? attribute(list, "AXChildren")) as? [AXUIElement],
-              rows.count == latest.count, zip(rows, latest).allSatisfy({ CFEqual($0, $1) }),
-              attribute(rows[index], "AXSelected") as? Bool == true,
+              let latest = rowsOrChildren(of: list),
+              rows.count == latest.count else { throw WeChatBlock.ambiguous }
+        for i in rows.indices {
+            guard CFEqual(rows[i], latest[i]) else { throw WeChatBlock.ambiguous }
+        }
+        guard attribute(rows[index], "AXSelected") as? Bool == true,
               string(rows[index], "AXTitle") == contact,
               string(rows[index], "AXDescription") == snapshot[index].category,
               string(search, "AXValue") == contact else { throw WeChatBlock.ambiguous }
