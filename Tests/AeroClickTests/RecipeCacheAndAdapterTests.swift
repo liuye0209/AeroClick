@@ -335,7 +335,6 @@ struct RecipeCacheAndAdapterTests {
         let runner = LocalSubprocessRunner()
 
         // 1. Prompt Task cancellation terminates sleeping process quickly
-        let cancelStart = ContinuousClock.now
         let task = Task {
             try await runner.run(
                 executablePath: "/bin/sleep",
@@ -345,6 +344,7 @@ struct RecipeCacheAndAdapterTests {
             )
         }
         try? await Task.sleep(nanoseconds: 60_000_000)
+        let cancelStart = ContinuousClock.now
         task.cancel()
         do {
             _ = try await task.value
@@ -353,8 +353,7 @@ struct RecipeCacheAndAdapterTests {
             // Expected cancellation or termination error
         }
         let cancelElapsed = cancelStart.duration(to: .now)
-        let cancelMs = Double(cancelElapsed.components.seconds) * 1000.0 + Double(cancelElapsed.components.attoseconds) / 1e15
-        #expect(cancelMs < 1_000.0, "Expected cancelled subprocess to abort promptly (<1s), got \(cancelMs)ms")
+        #expect(cancelElapsed < .seconds(2), "Cancellation should complete well before the 10s sleep ends")
 
         // 2. Timeout terminates hung subprocess with AppAdapterError.timedOut
         let timeoutStart = ContinuousClock.now

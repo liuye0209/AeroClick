@@ -142,7 +142,10 @@ struct OverlayStateTests {
         #expect(spyWindow.orderFrontCount == 1)
         #expect(controller.isPanelVisible)
 
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while controller.isPanelVisible, !Task.isCancelled, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
         #expect(spyWindow.orderOutCount == 2)
         #expect(!controller.isPanelVisible)
 

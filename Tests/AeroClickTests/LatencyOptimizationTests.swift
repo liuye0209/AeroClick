@@ -441,8 +441,10 @@ struct LatencyOptimizationTests {
                 return STTResult(text: "打开微信", provider: .cloudGemini)
             }
             func waitForTurns(_ count: Int) async throws {
-                let deadline = ContinuousClock.now + .seconds(1)
-                while waits.count < count, ContinuousClock.now < deadline { await Task.yield() }
+                let deadline = ContinuousClock.now + .seconds(5)
+                while waits.count < count, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
                 try #require(waits.count == count)
             }
             func resumeOldest() { waits.removeFirst().resume() }

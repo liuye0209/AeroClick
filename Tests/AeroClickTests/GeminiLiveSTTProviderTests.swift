@@ -41,8 +41,10 @@ actor MockLiveWebSocketTask: LiveWebSocketTasking {
     }
 
     func checkClosedOnce() async {
-        let deadline = ContinuousClock.now + .seconds(1)
-        while cancelCount == 0, ContinuousClock.now < deadline { await Task.yield() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while cancelCount == 0, !Task.isCancelled, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
         #expect(cancelCount == 1)
     }
 

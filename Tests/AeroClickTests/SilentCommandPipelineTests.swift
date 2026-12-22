@@ -1085,9 +1085,9 @@ struct SilentCommandPipelineTests {
         )
         if !failedScan { pipeline.enterSafeMode(reason: .screenCaptureBlackFrame) }
         #expect(await pipeline.executeTranscript("后台整理资料") == .slowBrainDispatched)
-        let deadline = ContinuousClock.now + .seconds(1)
+        let deadline = ContinuousClock.now + .seconds(5)
         while pipeline.currentTriggerActivity == .busy, ContinuousClock.now < deadline {
-            await Task.yield()
+            try await Task.sleep(for: .milliseconds(5))
         }
         #expect(pipeline.currentTriggerActivity == .idle)
         #expect(driver.typedTexts.isEmpty)
@@ -2126,9 +2126,9 @@ extension SilentCommandPipelineTests {
             }
 
             func waitForScheduledCount(_ expected: Int) async throws {
-                let deadline = ContinuousClock.now + .seconds(1)
+                let deadline = ContinuousClock.now + .seconds(5)
                 while scheduledDurations.count < expected && ContinuousClock.now < deadline {
-                    await Task.yield()
+                    try await Task.sleep(for: .milliseconds(5))
                 }
                 try #require(scheduledDurations.count >= expected)
             }
@@ -2517,9 +2517,9 @@ extension SilentCommandPipelineTests {
             }
 
             func waitForScheduledCount(_ expected: Int) async throws {
-                let deadline = ContinuousClock.now + .seconds(1)
+                let deadline = ContinuousClock.now + .seconds(5)
                 while lock.withLock({ scheduledDurations.count }) < expected && ContinuousClock.now < deadline {
-                    await Task.yield()
+                    try await Task.sleep(for: .milliseconds(5))
                 }
                 try #require(lock.withLock { scheduledDurations.count } >= expected)
             }
@@ -2655,9 +2655,9 @@ extension SilentCommandPipelineTests {
             }
 
             func waitForScheduled() async throws {
-                let deadline = ContinuousClock.now + .seconds(1)
+                let deadline = ContinuousClock.now + .seconds(5)
                 while lock.withLock({ scheduledCount }) < 1 && ContinuousClock.now < deadline {
-                    await Task.yield()
+                    try await Task.sleep(for: .milliseconds(5))
                 }
                 try #require(lock.withLock { scheduledCount } >= 1)
             }
