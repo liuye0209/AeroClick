@@ -120,18 +120,23 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
                 )
             },
             visionLookProvider: { roi, display in
+                let secureFieldLookup: @Sendable () async -> SecureFieldLookupResult = {
+                    await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync()
+                }
                 if let roi {
                     let result = try await ScreenCapturer.captureNormalizedROI(
                         region: roi,
                         excludingWindowID: excludedWindowID,
-                        display: display
+                        display: display,
+                        secureFieldLookup: secureFieldLookup
                     )
                     return result.jpegData
                 } else {
                     let result = try await ScreenCapturer.captureActiveWindowROI(
                         excludingWindowID: excludedWindowID,
                         display: display,
-                        previousHash: nil
+                        previousHash: nil,
+                        secureFieldLookup: secureFieldLookup
                     )
                     return result.jpegData
                 }
@@ -268,10 +273,14 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
                 safeTopInset: 0
             )
             do {
+                let secureFieldLookup: @Sendable () async -> SecureFieldLookupResult = {
+                    await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync()
+                }
                 let payload = try await ScreenCapturer.withActiveWindowFrame(
                     excludingWindowID: excludedWindowID,
                     display: display,
-                    maxLongEdge: 640
+                    maxLongEdge: 640,
+                    secureFieldLookup: secureFieldLookup
                 ) { @Sendable cgImage, _ -> ScreenDiagnosticResult in
                     let validation = ScreenFrameValidator.validate(cgImage)
                     let processed = try? ScreenCapturer.processCapturedImage(
@@ -306,6 +315,21 @@ final class AeroClickAppDelegate: NSObject, NSApplicationDelegate {
                     errorCode: .screenCaptureBlackFrame,
                     thumbnailJPEGData: nil,
                     detailMessage: AeroErrorCode.screenCaptureBlackFrame.userMessage
+                )
+            } catch let ScreenCaptureError.secureFieldRedactionUnavailable(reason) {
+                AeroLogger.perception.error(
+                    "Diagnostic screenshot blocked [PERCEPTION_FAILED] secure-field redaction unavailable (reason=\(reason, privacy: .public))"
+                )
+                commandPipeline?.enterSafeMode(reason: .perceptionFailed)
+                return ScreenDiagnosticResult(
+                    pixelWidth: 0,
+                    pixelHeight: 0,
+                    maxRGB: 0,
+                    maxAlpha: 0,
+                    meanLuminance: 0,
+                    errorCode: .perceptionFailed,
+                    thumbnailJPEGData: nil,
+                    detailMessage: "安全脱敏校验不可用（\(reason)），已阻断截图并进入安全模式。"
                 )
             } catch {
                 commandPipeline?.enterSafeMode(reason: .tccScreenDenied)

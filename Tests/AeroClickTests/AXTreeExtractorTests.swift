@@ -225,4 +225,87 @@ struct AXTreeExtractorTests {
         #expect(SensitiveContentFilter.isSensitiveText("••••••"))
         #expect(!SensitiveContentFilter.isSensitiveText("发送消息"))
     }
+
+    @Test("Async secure-field lookup returns unavailable on failure or timeout instead of empty array")
+    func secureFieldAsyncLookupFailsClosedOnFailureAndTimeout() async {
+        let nilProvider: @Sendable (Int, Float) async -> AXFocusedWindowRaw? = { _, _ in
+            nil
+        }
+        let nilResult: SecureFieldLookupResult = await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync(
+            timeoutSeconds: 0.08,
+            rawProvider: nilProvider
+        )
+        if case let .unavailable(reason) = nilResult {
+            #expect(!reason.isEmpty)
+        } else {
+            Issue.record("Expected .unavailable on nil AX lookup, got \(nilResult)")
+        }
+
+        let releaseWorker = DispatchSemaphore(value: 0)
+        let timedOutProvider: @Sendable (Int, Float) async -> AXFocusedWindowRaw? = { _, timeout in
+            await AXExtractorRunner.runWithTimeout(timeoutSeconds: Double(timeout)) {
+                _ = releaseWorker.wait(timeout: .now() + 3)
+                let root = AXRawNode(role: "AXWindow", frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+                return AXFocusedWindowRaw(
+                    appName: "SlowApp",
+                    bundleIdentifier: "com.example.slow",
+                    windowTitle: "Slow",
+                    windowFrame: root.frame,
+                    rawRoot: root
+                )
+            }
+        }
+        let timedOutResult: SecureFieldLookupResult = await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync(
+            timeoutSeconds: 0.05,
+            rawProvider: timedOutProvider
+        )
+        releaseWorker.signal()
+        if case let .unavailable(reason) = timedOutResult {
+            #expect(!reason.isEmpty)
+        } else {
+            Issue.record("Expected .unavailable on timed-out AX lookup, got \(timedOutResult)")
+        }
+
+        let cleanRoot = AXRawNode(
+            role: "AXWindow",
+            frame: CGRect(x: 0, y: 0, width: 400, height: 300),
+            children: [
+                AXRawNode(role: "AXTextField", title: "Search", frame: CGRect(x: 20, y: 20, width: 200, height: 30)),
+            ]
+        )
+        let cleanWindow = AXFocusedWindowRaw(
+            appName: "CleanApp",
+            bundleIdentifier: "com.example.clean",
+            windowTitle: "Clean",
+            windowFrame: cleanRoot.frame,
+            rawRoot: cleanRoot
+        )
+        let emptyResult: SecureFieldLookupResult = await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync(
+            timeoutSeconds: 0.08,
+            rawProvider: { _, _ in cleanWindow }
+        )
+        #expect(emptyResult == .verified([]))
+
+        let visibleSecureRect = CGRect(x: 100, y: 80, width: 180, height: 32)
+        let secureRoot = AXRawNode(
+            role: "AXWindow",
+            frame: CGRect(x: 0, y: 0, width: 400, height: 300),
+            children: [
+                AXRawNode(role: "AXSecureTextField", frame: visibleSecureRect),
+                AXRawNode(role: "AXSecureTextField", frame: CGRect(x: 10, y: 10, width: 50, height: 20), isHidden: true),
+            ]
+        )
+        let secureWindow = AXFocusedWindowRaw(
+            appName: "AuthApp",
+            bundleIdentifier: "com.example.auth",
+            windowTitle: "Login",
+            windowFrame: secureRoot.frame,
+            rawRoot: secureRoot
+        )
+        let populatedResult: SecureFieldLookupResult = await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync(
+            timeoutSeconds: 0.08,
+            rawProvider: { _, _ in secureWindow }
+        )
+        #expect(populatedResult == .verified([visibleSecureRect]))
+    }
 }

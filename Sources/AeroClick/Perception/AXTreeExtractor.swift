@@ -118,6 +118,13 @@ public struct AXFocusedWindowRaw: Sendable, Equatable {
     }
 }
 
+/// Explicit outcome of foreground `AXSecureTextField` lookup so callers never conflate
+/// a verified empty list (`.verified([])`) with a timed-out or failed Accessibility query.
+public enum SecureFieldLookupResult: Sendable, Equatable {
+    case verified([CGRect])
+    case unavailable(String)
+}
+
 /// Dedicated serial background executor for Accessibility IPC with hard timeout abandonment.
 /// Prevents slow or unresponsive apps (e.g. Electron/Chrome) from stalling `@MainActor` or perception pipelines.
 public enum AXExtractorRunner: Sendable {
@@ -361,14 +368,19 @@ public enum AXTreeExtractor: Sendable {
         let bundleIdentifier: String?
     }
 
-    /// Safely captures the foreground focused window's raw AX hierarchy on an isolated serial queue
-    /// with a strict `0.15s` `AXUIElementSetMessagingTimeout` + deadline budget. Never sets `AXEnhancedUserInterface`.
-    /// Returns `nil` immediately if the app stalls or exceeds the timeout budget.
-    public static func captureFocusedWindowRawAsync(
-        maxDepth: Int = defaultMaxDepth,
-        timeoutSeconds: Float = defaultMessagingTimeoutSeconds
-    ) async -> AXFocusedWindowRaw? {
-        guard PermissionGate.isAccessibilityTrusted() else { return nil }
+    private enum RawCaptureOutcome: Sendable {
+        case captured(AXFocusedWindowRaw)
+        case unavailable(String)
+    }
+
+    private static func captureFocusedWindowRawOutcomeAsync(
+        maxDepth: Int,
+        timeoutSeconds: Float,
+        rejectPartialTimeout: Bool
+    ) async -> RawCaptureOutcome {
+        guard PermissionGate.isAccessibilityTrusted() else {
+            return .unavailable("accessibility_untrusted")
+        }
         let appInfo = await MainActor.run { () -> FrontmostAppInfo? in
             guard let frontApp = NSWorkspace.shared.frontmostApplication,
                   frontApp.bundleIdentifier != Bundle.main.bundleIdentifier
@@ -381,17 +393,43 @@ public enum AXTreeExtractor: Sendable {
                 bundleIdentifier: frontApp.bundleIdentifier
             )
         }
-        guard let appInfo else { return nil }
+        guard let appInfo else {
+            return .unavailable("frontmost_app_unavailable")
+        }
 
         let effectiveTimeout = max(0.02, timeoutSeconds)
-        return await AXExtractorRunner.runWithTimeout(timeoutSeconds: Double(effectiveTimeout)) {
+        let raw = await AXExtractorRunner.runWithTimeout(timeoutSeconds: Double(effectiveTimeout)) {
             captureRawSync(
                 pid: appInfo.pid,
                 appName: appInfo.appName,
                 bundleIdentifier: appInfo.bundleIdentifier,
                 maxDepth: maxDepth,
-                timeoutSeconds: effectiveTimeout
+                timeoutSeconds: effectiveTimeout,
+                rejectPartialTimeout: rejectPartialTimeout
             )
+        }
+        guard let raw else {
+            return .unavailable("ax_lookup_timed_out_or_failed")
+        }
+        return .captured(raw)
+    }
+
+    /// Safely captures the foreground focused window's raw AX hierarchy on an isolated serial queue
+    /// with a strict `0.15s` `AXUIElementSetMessagingTimeout` + deadline budget. Never sets `AXEnhancedUserInterface`.
+    /// Returns `nil` immediately if the app stalls or exceeds the timeout budget.
+    public static func captureFocusedWindowRawAsync(
+        maxDepth: Int = defaultMaxDepth,
+        timeoutSeconds: Float = defaultMessagingTimeoutSeconds
+    ) async -> AXFocusedWindowRaw? {
+        switch await captureFocusedWindowRawOutcomeAsync(
+            maxDepth: maxDepth,
+            timeoutSeconds: timeoutSeconds,
+            rejectPartialTimeout: false
+        ) {
+        case let .captured(raw):
+            return raw
+        case .unavailable:
+            return nil
         }
     }
 
@@ -423,7 +461,8 @@ public enum AXTreeExtractor: Sendable {
         appName: String,
         bundleIdentifier: String?,
         maxDepth: Int,
-        timeoutSeconds: Float
+        timeoutSeconds: Float,
+        rejectPartialTimeout: Bool = false
     ) -> AXFocusedWindowRaw? {
         autoreleasepool {
             let deadline = CFAbsoluteTimeGetCurrent() + Double(timeoutSeconds)
@@ -448,7 +487,7 @@ public enum AXTreeExtractor: Sendable {
                 deadline: deadline,
                 timedOut: &timedOut
             )
-            if timedOut && rawRoot.children.isEmpty && rawRoot.frame.isEmpty {
+            if timedOut && (rejectPartialTimeout || (rawRoot.children.isEmpty && rawRoot.frame.isEmpty)) {
                 return nil
             }
             return AXFocusedWindowRaw(
@@ -484,16 +523,30 @@ public enum AXTreeExtractor: Sendable {
 
     /// Timeout-guarded async lookup of visible `AXSecureTextField` frames in the frontmost app.
     /// Uses `AXExtractorRunner` with a strict IPC timeout and never sets `AXEnhancedUserInterface`.
+    /// Returns `.unavailable` instead of `[]` whenever Accessibility cannot be verified completely.
     public static func captureFocusedWindowSecureFieldFramesAsync(
         timeoutSeconds: Float = 0.08
-    ) async -> [CGRect] {
-        guard let raw = await captureFocusedWindowRawAsync(
+    ) async -> SecureFieldLookupResult {
+        switch await captureFocusedWindowRawOutcomeAsync(
             maxDepth: defaultMaxDepth,
-            timeoutSeconds: timeoutSeconds
-        ) else {
-            return []
+            timeoutSeconds: timeoutSeconds,
+            rejectPartialTimeout: true
+        ) {
+        case let .captured(raw):
+            return .verified(collectSecureTextFieldFrames(from: raw.rawRoot))
+        case let .unavailable(reason):
+            return .unavailable(reason)
         }
-        return collectSecureTextFieldFrames(from: raw.rawRoot)
+    }
+
+    static func captureFocusedWindowSecureFieldFramesAsync(
+        timeoutSeconds: Float = 0.08,
+        rawProvider: @Sendable (Int, Float) async -> AXFocusedWindowRaw?
+    ) async -> SecureFieldLookupResult {
+        guard let raw = await rawProvider(defaultMaxDepth, timeoutSeconds) else {
+            return .unavailable("ax_lookup_timed_out_or_failed")
+        }
+        return .verified(collectSecureTextFieldFrames(from: raw.rawRoot))
     }
 
     /// Captures the foreground focused window's compressed AX tree on macOS.

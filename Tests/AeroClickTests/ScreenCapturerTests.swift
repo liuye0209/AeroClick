@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import os
 import Testing
 @testable import AeroClick
 
@@ -179,6 +180,250 @@ struct ScreenCapturerTests {
         let emptyROI = NormalizedRect(x: 500, y: 500, width: 0, height: 0)
         #expect(throws: ScreenCaptureError.scalingFailed) {
             _ = try ScreenCapturer.processZoomedROI(source, normalizedROI: emptyROI)
+        }
+    }
+
+    private struct RGBAPixel: Sendable {
+        let r: UInt8
+        let g: UInt8
+        let b: UInt8
+        let a: UInt8
+    }
+
+    private struct RedactionSamplePair: Sendable {
+        let inside: RGBAPixel
+        let outside: RGBAPixel
+    }
+
+    private func makeSolidRGBAImage(
+        width: Int,
+        height: Int,
+        r: UInt8,
+        g: UInt8,
+        b: UInt8,
+        a: UInt8
+    ) throws -> CGImage {
+        let pixelCount: Int = width * height
+        var bytes = [UInt8](repeating: 0, count: pixelCount * 4)
+        for index in 0..<pixelCount {
+            let offset: Int = index * 4
+            bytes[offset] = r
+            bytes[offset + 1] = g
+            bytes[offset + 2] = b
+            bytes[offset + 3] = a
+        }
+        let colorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo: UInt32 = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ), let image = context.makeImage() else {
+            throw ScreenCaptureError.scalingFailed
+        }
+        return image
+    }
+
+    private func sampleRGBAPixel(
+        _ image: CGImage,
+        x: Int,
+        yFromTop: Int
+    ) throws -> RGBAPixel {
+        let width: Int = image.width
+        let height: Int = image.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo: UInt32 = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw ScreenCaptureError.scalingFailed
+        }
+        let drawRect = CGRect(x: 0, y: 0, width: width, height: height)
+        context.draw(image, in: drawRect)
+        let offset: Int = (yFromTop * width + x) * 4
+        return RGBAPixel(
+            r: bytes[offset],
+            g: bytes[offset + 1],
+            b: bytes[offset + 2],
+            a: bytes[offset + 3]
+        )
+    }
+
+    private func decodeJPEGImage(_ data: Data) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
+            throw ScreenCaptureError.jpegEncodingFailed
+        }
+        return image
+    }
+
+    @Test("Fail-closed: captureDisplayRegion blocks capture and JPEG encoding when secure-field lookup is unavailable")
+    func captureDisplayRegionFailsClosedWhenSecureLookupUnavailable() async throws {
+        let reason = "ax_lookup_timed_out_or_failed"
+        let captureRect = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let captureInvoked = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let fallbackImage: CGImage = try makeSolidRGBAImage(width: 200, height: 100, r: 240, g: 240, b: 240, a: 255)
+
+        let lookup: @Sendable () async -> SecureFieldLookupResult = {
+            .unavailable(reason)
+        }
+        let captureImage: @Sendable () async throws -> CGImage = {
+            captureInvoked.withLock { $0 = true }
+            return fallbackImage
+        }
+
+        await #expect(throws: ScreenCaptureError.secureFieldRedactionUnavailable(reason)) {
+            _ = try await ScreenCapturer.captureDisplayRegion(
+                capturedAXRect: captureRect,
+                localROI: captureRect,
+                previousHash: nil,
+                secureFieldLookup: lookup,
+                captureImage: captureImage
+            )
+        }
+
+        let didInvokeCapture: Bool = captureInvoked.withLock { $0 }
+        #expect(!didInvokeCapture)
+        #expect(ScreenCaptureError.secureFieldRedactionUnavailable(reason).errorCode == .perceptionFailed)
+    }
+
+    @Test("Fail-closed: withActiveWindowFrame and SensitiveRegionRedactor block when secure-field lookup is unavailable")
+    func withActiveWindowFrameFailsClosedWhenSecureLookupUnavailable() async throws {
+        let reason = "accessibility_untrusted"
+        let windowRect = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let captureInvoked = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let bodyInvoked = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let fallbackImage: CGImage = try makeSolidRGBAImage(width: 200, height: 100, r: 240, g: 240, b: 240, a: 255)
+
+        let lookup: @Sendable () async -> SecureFieldLookupResult = {
+            .unavailable(reason)
+        }
+        let captureImage: @Sendable () async throws -> CGImage = {
+            captureInvoked.withLock { $0 = true }
+            return fallbackImage
+        }
+        let body: @Sendable (CGImage, CGRect) throws -> Int = { _, _ in
+            bodyInvoked.withLock { $0 = true }
+            return 1
+        }
+
+        await #expect(throws: ScreenCaptureError.secureFieldRedactionUnavailable(reason)) {
+            _ = try await ScreenCapturer.withActiveWindowFrame(
+                windowAXFrame: windowRect,
+                secureFieldLookup: lookup,
+                captureImage: captureImage,
+                body: body
+            )
+        }
+
+        let didInvokeCapture: Bool = captureInvoked.withLock { $0 }
+        let didInvokeBody: Bool = bodyInvoked.withLock { $0 }
+        #expect(!didInvokeCapture)
+        #expect(!didInvokeBody)
+
+        #expect(throws: ScreenCaptureError.secureFieldRedactionUnavailable(reason)) {
+            _ = try SensitiveRegionRedactor.redact(
+                fallbackImage,
+                capturedAXRect: windowRect,
+                lookupResult: .unavailable(reason)
+            )
+        }
+    }
+
+    @Test("Verified empty secure-field lookup preserves normal captureDisplayRegion and withActiveWindowFrame output")
+    func verifiedEmptySecureLookupAllowsNormalCapture() async throws {
+        let captureRect = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let brightImage: CGImage = try makeSolidRGBAImage(width: 200, height: 100, r: 240, g: 240, b: 240, a: 255)
+
+        let lookup: @Sendable () async -> SecureFieldLookupResult = {
+            .verified([])
+        }
+        let captureImage: @Sendable () async throws -> CGImage = {
+            brightImage
+        }
+
+        let captureResult = try await ScreenCapturer.captureDisplayRegion(
+            capturedAXRect: captureRect,
+            localROI: captureRect,
+            previousHash: nil,
+            secureFieldLookup: lookup,
+            captureImage: captureImage
+        )
+
+        #expect(!captureResult.unchanged)
+        #expect(captureResult.jpegData != nil)
+        if let jpegData = captureResult.jpegData {
+            #expect(jpegData.count > 100)
+            #expect(jpegData[0] == 0xFF && jpegData[1] == 0xD8)
+            let decoded: CGImage = try decodeJPEGImage(jpegData)
+            let pixel: RGBAPixel = try sampleRGBAPixel(decoded, x: 130, yFromTop: 30)
+            #expect(pixel.r >= 220 && pixel.g >= 220 && pixel.b >= 220)
+        }
+
+        let body: @Sendable (CGImage, CGRect) throws -> RGBAPixel = { image, frame in
+            #expect(frame == captureRect)
+            return try self.sampleRGBAPixel(image, x: 130, yFromTop: 30)
+        }
+        let framePixel: RGBAPixel = try await ScreenCapturer.withActiveWindowFrame(
+            windowAXFrame: captureRect,
+            secureFieldLookup: lookup,
+            captureImage: captureImage,
+            body: body
+        )
+        #expect(framePixel.r >= 230 && framePixel.g >= 230 && framePixel.b >= 230)
+    }
+
+    @Test("Verified non-empty secure-field lookup masks sensitive region black in captureDisplayRegion and withActiveWindowFrame")
+    func verifiedSecureLookupMasksSensitiveRegion() async throws {
+        let captureRect = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let secureRect = CGRect(x: 100, y: 20, width: 60, height: 20)
+        let brightImage: CGImage = try makeSolidRGBAImage(width: 200, height: 100, r: 240, g: 240, b: 240, a: 255)
+
+        let lookup: @Sendable () async -> SecureFieldLookupResult = {
+            .verified([secureRect])
+        }
+        let captureImage: @Sendable () async throws -> CGImage = {
+            brightImage
+        }
+
+        let frameSamples: RedactionSamplePair = try await ScreenCapturer.withActiveWindowFrame(
+            windowAXFrame: captureRect,
+            secureFieldLookup: lookup,
+            captureImage: captureImage
+        ) { @Sendable (image: CGImage, _: CGRect) throws -> RedactionSamplePair in
+            let inside: RGBAPixel = try self.sampleRGBAPixel(image, x: 130, yFromTop: 30)
+            let outside: RGBAPixel = try self.sampleRGBAPixel(image, x: 20, yFromTop: 20)
+            return RedactionSamplePair(inside: inside, outside: outside)
+        }
+        #expect(frameSamples.inside.r == 0 && frameSamples.inside.g == 0 && frameSamples.inside.b == 0 && frameSamples.inside.a == 255)
+        #expect(frameSamples.outside.r >= 230 && frameSamples.outside.g >= 230 && frameSamples.outside.b >= 230)
+
+        let captureResult = try await ScreenCapturer.captureDisplayRegion(
+            capturedAXRect: captureRect,
+            localROI: captureRect,
+            previousHash: nil,
+            secureFieldLookup: lookup,
+            captureImage: captureImage
+        )
+        #expect(captureResult.jpegData != nil)
+        if let jpegData = captureResult.jpegData {
+            let decoded: CGImage = try decodeJPEGImage(jpegData)
+            let insideJPEG: RGBAPixel = try sampleRGBAPixel(decoded, x: 130, yFromTop: 30)
+            let outsideJPEG: RGBAPixel = try sampleRGBAPixel(decoded, x: 20, yFromTop: 20)
+            #expect(insideJPEG.r <= 15 && insideJPEG.g <= 15 && insideJPEG.b <= 15)
+            #expect(outsideJPEG.r >= 220 && outsideJPEG.g >= 220 && outsideJPEG.b >= 220)
         }
     }
 }
