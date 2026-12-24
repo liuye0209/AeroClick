@@ -18,10 +18,12 @@ public enum ScreenCaptureError: Error, Sendable, Equatable {
     case scalingFailed
     case jpegEncodingFailed
     case blackOrTransparentFrame
+    case secureFieldRedactionUnavailable(String)
 
     public var errorCode: AeroErrorCode? {
         switch self {
         case .blackOrTransparentFrame: return .screenCaptureBlackFrame
+        case .secureFieldRedactionUnavailable: return .perceptionFailed
         default: return nil
         }
     }
@@ -236,15 +238,66 @@ public enum SensitiveRegionRedactor: Sendable {
         capturedAXRect: CGRect,
         sensitiveAXRects: [CGRect]
     ) -> CGImage {
-        guard !sensitiveAXRects.isEmpty,
-              cgImage.width > 0, cgImage.height > 0,
-              capturedAXRect.width > 0, capturedAXRect.height > 0
-        else {
+        let pixelRects = computeRedactionPixelRects(
+            imageWidth: cgImage.width,
+            imageHeight: cgImage.height,
+            capturedAXRect: capturedAXRect,
+            sensitiveAXRects: sensitiveAXRects
+        )
+        guard !pixelRects.isEmpty else {
             return cgImage
         }
+        return renderRedactedImage(cgImage, pixelRects: pixelRects) ?? cgImage
+    }
 
-        let imageWidth = CGFloat(cgImage.width)
-        let imageHeight = CGFloat(cgImage.height)
+    /// Fail-closed redaction requiring an explicit `SecureFieldLookupResult`.
+    /// Rejects `.unavailable` and any failed redaction render instead of passing through unredacted pixels.
+    public static func redact(
+        _ cgImage: CGImage,
+        capturedAXRect: CGRect,
+        lookupResult: SecureFieldLookupResult
+    ) throws -> CGImage {
+        switch lookupResult {
+        case let .unavailable(reason):
+            AeroLogger.perception.error(
+                "Blocked screenshot redaction [PERCEPTION_FAILED] secure-field lookup unavailable (reason=\(reason, privacy: .public))"
+            )
+            throw ScreenCaptureError.secureFieldRedactionUnavailable(reason)
+        case let .verified(sensitiveAXRects):
+            let pixelRects = computeRedactionPixelRects(
+                imageWidth: cgImage.width,
+                imageHeight: cgImage.height,
+                capturedAXRect: capturedAXRect,
+                sensitiveAXRects: sensitiveAXRects
+            )
+            guard !pixelRects.isEmpty else {
+                return cgImage
+            }
+            guard let redacted = renderRedactedImage(cgImage, pixelRects: pixelRects) else {
+                AeroLogger.perception.error(
+                    "Blocked screenshot redaction [PERCEPTION_FAILED] failed to render opaque mask"
+                )
+                throw ScreenCaptureError.secureFieldRedactionUnavailable("redaction_render_failed")
+            }
+            return redacted
+        }
+    }
+
+    private static func computeRedactionPixelRects(
+        imageWidth widthInt: Int,
+        imageHeight heightInt: Int,
+        capturedAXRect: CGRect,
+        sensitiveAXRects: [CGRect]
+    ) -> [CGRect] {
+        guard !sensitiveAXRects.isEmpty,
+              widthInt > 0, heightInt > 0,
+              capturedAXRect.width > 0, capturedAXRect.height > 0
+        else {
+            return []
+        }
+
+        let imageWidth = CGFloat(widthInt)
+        let imageHeight = CGFloat(heightInt)
         let imageBounds = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
 
         var pixelRects: [CGRect] = []
@@ -273,11 +326,14 @@ public enum SensitiveRegionRedactor: Sendable {
                 pixelRects.append(padded)
             }
         }
+        return pixelRects
+    }
 
-        guard !pixelRects.isEmpty else {
-            return cgImage
-        }
-
+    private static func renderRedactedImage(
+        _ cgImage: CGImage,
+        pixelRects: [CGRect]
+    ) -> CGImage? {
+        let imageBounds = CGRect(x: 0, y: 0, width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
         return autoreleasepool {
             let colorSpace = CGColorSpaceCreateDeviceRGB()
             guard let context = CGContext(
@@ -289,7 +345,7 @@ public enum SensitiveRegionRedactor: Sendable {
                 space: colorSpace,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             ) else {
-                return cgImage
+                return nil
             }
 
             context.draw(cgImage, in: imageBounds)
@@ -297,7 +353,7 @@ public enum SensitiveRegionRedactor: Sendable {
             for rect in pixelRects {
                 context.fill(rect)
             }
-            return context.makeImage() ?? cgImage
+            return context.makeImage()
         }
     }
 }
@@ -461,7 +517,10 @@ public enum ScreenCapturer: Sendable {
         previousHash: UInt64? = nil,
         maxLongEdge: Int = defaultMaxLongEdge,
         jpegQuality: Double = defaultJPEGQuality,
-        hammingThreshold: Int = ImageHasher.defaultUnchangedThreshold
+        hammingThreshold: Int = ImageHasher.defaultUnchangedThreshold,
+        secureFieldLookup: @Sendable () async -> SecureFieldLookupResult = {
+            await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync()
+        }
     ) async throws -> ScreenCaptureResult {
         let clamped = region.clamped()
         guard clamped.width > 0, clamped.height > 0 else {
@@ -490,7 +549,8 @@ public enum ScreenCapturer: Sendable {
             previousHash: previousHash,
             maxLongEdge: maxLongEdge,
             jpegQuality: jpegQuality,
-            hammingThreshold: hammingThreshold
+            hammingThreshold: hammingThreshold,
+            secureFieldLookup: secureFieldLookup
         )
     }
 
@@ -501,7 +561,10 @@ public enum ScreenCapturer: Sendable {
         previousHash: UInt64? = nil,
         maxLongEdge: Int = defaultMaxLongEdge,
         jpegQuality: Double = defaultJPEGQuality,
-        hammingThreshold: Int = ImageHasher.defaultUnchangedThreshold
+        hammingThreshold: Int = ImageHasher.defaultUnchangedThreshold,
+        secureFieldLookup: @Sendable () async -> SecureFieldLookupResult = {
+            await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync()
+        }
     ) async throws -> ScreenCaptureResult {
         let (targetDisplay, contentFilter, localROI) = try await resolveActiveWindowCaptureTarget(
             excludingWindowID: excludingWindowID,
@@ -515,7 +578,8 @@ public enum ScreenCapturer: Sendable {
             previousHash: previousHash,
             maxLongEdge: maxLongEdge,
             jpegQuality: jpegQuality,
-            hammingThreshold: hammingThreshold
+            hammingThreshold: hammingThreshold,
+            secureFieldLookup: secureFieldLookup
         )
     }
 
@@ -526,6 +590,9 @@ public enum ScreenCapturer: Sendable {
         excludingWindowID: CGWindowID,
         display: DisplayBounds,
         maxLongEdge: Int = defaultOCRMaxLongEdge,
+        secureFieldLookup: @Sendable () async -> SecureFieldLookupResult = {
+            await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync()
+        },
         body: @Sendable (CGImage, CGRect) throws -> T
     ) async throws -> T {
         let (targetDisplay, filter, localROI) = try await resolveActiveWindowCaptureTarget(
@@ -552,27 +619,37 @@ public enum ScreenCapturer: Sendable {
             height: localROI.height
         )
 
-        let sensitiveRects = await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync()
+        let lookupResult = await secureFieldLookup()
+        try ensureSecureFieldLookupVerified(lookupResult, context: "OCR frame")
+
         let capturedImage = try await SCScreenshotManager.captureImage(
             contentFilter: filter,
             configuration: config
         )
 
-        return try autoreleasepool {
-            let validation = ScreenFrameValidator.validate(capturedImage)
-            guard validation.isValid else {
-                AeroLogger.perception.error(
-                    "Rejected OCR frame [SCREEN_CAPTURE_BLACK_FRAME] (allBlack=\(validation.isAllBlack, privacy: .public), allTransparent=\(validation.isAllTransparent, privacy: .public))"
-                )
-                throw ScreenCaptureError.blackOrTransparentFrame
-            }
-            let redactedImage = SensitiveRegionRedactor.redact(
-                capturedImage,
-                capturedAXRect: windowAXFrame,
-                sensitiveAXRects: sensitiveRects
-            )
-            return try body(redactedImage, windowAXFrame)
-        }
+        return try finalizeActiveWindowFrame(
+            capturedImage,
+            windowAXFrame: windowAXFrame,
+            lookupResult: lookupResult,
+            body: body
+        )
+    }
+
+    static func withActiveWindowFrame<T: Sendable>(
+        windowAXFrame: CGRect,
+        secureFieldLookup: @Sendable () async -> SecureFieldLookupResult,
+        captureImage: @Sendable () async throws -> CGImage,
+        body: @Sendable (CGImage, CGRect) throws -> T
+    ) async throws -> T {
+        let lookupResult = await secureFieldLookup()
+        try ensureSecureFieldLookupVerified(lookupResult, context: "OCR frame")
+        let capturedImage = try await captureImage()
+        return try finalizeActiveWindowFrame(
+            capturedImage,
+            windowAXFrame: windowAXFrame,
+            lookupResult: lookupResult,
+            body: body
+        )
     }
 
     private static func resolveActiveWindowCaptureTarget(
@@ -659,7 +736,8 @@ public enum ScreenCapturer: Sendable {
         previousHash: UInt64?,
         maxLongEdge: Int,
         jpegQuality: Double,
-        hammingThreshold: Int
+        hammingThreshold: Int,
+        secureFieldLookup: @Sendable () async -> SecureFieldLookupResult
     ) async throws -> ScreenCaptureResult {
         let config = SCStreamConfiguration()
         config.sourceRect = localROI
@@ -679,14 +757,97 @@ public enum ScreenCapturer: Sendable {
             width: localROI.width,
             height: localROI.height
         )
-        let sensitiveRects = await AXTreeExtractor.captureFocusedWindowSecureFieldFramesAsync()
+        let lookupResult = await secureFieldLookup()
+        try ensureSecureFieldLookupVerified(lookupResult, context: "display")
 
         let capturedImage = try await SCScreenshotManager.captureImage(
             contentFilter: contentFilter,
             configuration: config
         )
 
-        return try autoreleasepool {
+        return try finalizeDisplayCapture(
+            capturedImage,
+            capturedAXRect: capturedAXRect,
+            localROI: localROI,
+            lookupResult: lookupResult,
+            previousHash: previousHash,
+            maxLongEdge: maxLongEdge,
+            jpegQuality: jpegQuality,
+            hammingThreshold: hammingThreshold
+        )
+    }
+
+    static func captureDisplayRegion(
+        capturedAXRect: CGRect,
+        localROI: CGRect,
+        previousHash: UInt64?,
+        maxLongEdge: Int = defaultMaxLongEdge,
+        jpegQuality: Double = defaultJPEGQuality,
+        hammingThreshold: Int = ImageHasher.defaultUnchangedThreshold,
+        secureFieldLookup: @Sendable () async -> SecureFieldLookupResult,
+        captureImage: @Sendable () async throws -> CGImage
+    ) async throws -> ScreenCaptureResult {
+        let lookupResult = await secureFieldLookup()
+        try ensureSecureFieldLookupVerified(lookupResult, context: "display")
+        let capturedImage = try await captureImage()
+        return try finalizeDisplayCapture(
+            capturedImage,
+            capturedAXRect: capturedAXRect,
+            localROI: localROI,
+            lookupResult: lookupResult,
+            previousHash: previousHash,
+            maxLongEdge: maxLongEdge,
+            jpegQuality: jpegQuality,
+            hammingThreshold: hammingThreshold
+        )
+    }
+
+    private static func ensureSecureFieldLookupVerified(
+        _ lookupResult: SecureFieldLookupResult,
+        context: String
+    ) throws {
+        if case let .unavailable(reason) = lookupResult {
+            AeroLogger.perception.error(
+                "Blocked \(context, privacy: .public) capture [PERCEPTION_FAILED] secure-field lookup unavailable (reason=\(reason, privacy: .public))"
+            )
+            throw ScreenCaptureError.secureFieldRedactionUnavailable(reason)
+        }
+    }
+
+    private static func finalizeActiveWindowFrame<T: Sendable>(
+        _ capturedImage: CGImage,
+        windowAXFrame: CGRect,
+        lookupResult: SecureFieldLookupResult,
+        body: @Sendable (CGImage, CGRect) throws -> T
+    ) throws -> T {
+        try autoreleasepool {
+            let validation = ScreenFrameValidator.validate(capturedImage)
+            guard validation.isValid else {
+                AeroLogger.perception.error(
+                    "Rejected OCR frame [SCREEN_CAPTURE_BLACK_FRAME] (allBlack=\(validation.isAllBlack, privacy: .public), allTransparent=\(validation.isAllTransparent, privacy: .public))"
+                )
+                throw ScreenCaptureError.blackOrTransparentFrame
+            }
+            let redactedImage = try SensitiveRegionRedactor.redact(
+                capturedImage,
+                capturedAXRect: windowAXFrame,
+                lookupResult: lookupResult
+            )
+            return try body(redactedImage, windowAXFrame)
+        }
+    }
+
+    private static func finalizeDisplayCapture(
+        _ capturedImage: CGImage,
+        capturedAXRect: CGRect,
+        localROI: CGRect,
+        lookupResult: SecureFieldLookupResult,
+        previousHash: UInt64?,
+        maxLongEdge: Int,
+        jpegQuality: Double,
+        hammingThreshold: Int
+    ) throws -> ScreenCaptureResult {
+        try autoreleasepool {
             let validation = ScreenFrameValidator.validate(capturedImage)
             guard validation.isValid else {
                 AeroLogger.perception.error(
@@ -694,10 +855,10 @@ public enum ScreenCapturer: Sendable {
                 )
                 throw ScreenCaptureError.blackOrTransparentFrame
             }
-            let redactedImage = SensitiveRegionRedactor.redact(
+            let redactedImage = try SensitiveRegionRedactor.redact(
                 capturedImage,
                 capturedAXRect: capturedAXRect,
-                sensitiveAXRects: sensitiveRects
+                lookupResult: lookupResult
             )
             return try processCapturedImage(
                 redactedImage,
