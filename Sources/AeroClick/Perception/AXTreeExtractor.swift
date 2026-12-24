@@ -125,46 +125,263 @@ public enum SecureFieldLookupResult: Sendable, Equatable {
     case unavailable(String)
 }
 
-/// Dedicated serial background executor for Accessibility IPC with hard timeout abandonment.
-/// Prevents slow or unresponsive apps (e.g. Electron/Chrome) from stalling `@MainActor` or perception pipelines.
+/// Monotonic deadline and cooperative cancellation token shared between `AXExtractorRunner`
+/// and in-flight Accessibility tree traversals so timed-out or cancelled queries stop early.
+public struct AXExtractionBudget: Sendable {
+    public enum StopReason: Sendable, Equatable {
+        case none
+        case timedOut
+        case cancelled
+    }
+
+    public let deadline: ContinuousClock.Instant
+    private let stopState: OSAllocatedUnfairLock<StopReason>
+    private let nowProvider: @Sendable () -> ContinuousClock.Instant
+
+    public init(
+        timeoutSeconds: Double,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+    ) {
+        let clamped = max(0.0, timeoutSeconds)
+        self.nowProvider = now
+        self.deadline = now() + .seconds(clamped)
+        self.stopState = OSAllocatedUnfairLock(initialState: .none)
+    }
+
+    public var stopReason: StopReason {
+        let locked = stopState.withLock { $0 }
+        if locked != .none {
+            return locked
+        }
+        return nowProvider() >= deadline ? .timedOut : .none
+    }
+
+    public var isStopped: Bool {
+        stopReason != .none
+    }
+
+    public func markTimedOut() {
+        stopState.withLock { state in
+            if state == .none {
+                state = .timedOut
+            }
+        }
+    }
+
+    public func markCancelled() {
+        stopState.withLock { state in
+            if state == .none {
+                state = .cancelled
+            }
+        }
+    }
+
+    /// Returns a strictly positive IPC timeout in `(0, maxTimeout]` bounded by the remaining
+    /// monotonic budget, or `0` once stopped/expired (never pass `0` to `AXUIElementSetMessagingTimeout`).
+    public func remainingTimeoutSeconds(cappedAt maxTimeout: Float) -> Float {
+        guard !isStopped, maxTimeout > 0 else { return 0 }
+        let remaining = nowProvider().duration(to: deadline)
+        let seconds = Double(remaining.components.seconds)
+            + Double(remaining.components.attoseconds) / 1e18
+        guard seconds > 0 else { return 0 }
+        return min(maxTimeout, max(0.01, Float(seconds)))
+    }
+}
+
+/// Explicit outcome of an `AXExtractorRunner` execution so callers can distinguish
+/// completion from timeout, cancellation, and concurrency saturation.
+public enum AXRunOutcome<T: Sendable>: Sendable {
+    case completed(T?)
+    case timedOut
+    case saturated
+    case cancelled
+}
+
+extension AXRunOutcome: Equatable where T: Equatable {}
+
+/// Bounded concurrent background executor for Accessibility IPC with monotonic deadline,
+/// cooperative cancellation, and fail-fast saturation.
+/// Prevents one stalled app (e.g. Electron/Chrome) from head-of-line blocking subsequent
+/// queries while strictly capping concurrent background worker slots.
 public enum AXExtractorRunner: Sendable {
-    private static let serialQueue = DispatchQueue(
-        label: "com.local.aeroclick.ax-extractor",
-        qos: .userInitiated
-    )
+    /// Hard upper bound on concurrently executing AX IPC workers.
+    /// Allows simultaneous perception + secure-field lookup with headroom while preventing thread explosion.
+    public static let defaultMaxConcurrentOperations = 3
+
+    private struct WaitState<T: Sendable>: Sendable {
+        var continuation: CheckedContinuation<AXRunOutcome<T>, Never>?
+        var pendingOutcome: AXRunOutcome<T>?
+        var resolved = false
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    public final class Pool: Sendable {
+        public let maxConcurrentOperations: Int
+        private let workerQueue: DispatchQueue
+        private let inFlightCount = OSAllocatedUnfairLock(initialState: 0)
+
+        public init(
+            maxConcurrentOperations: Int = AXExtractorRunner.defaultMaxConcurrentOperations,
+            label: String = "com.local.aeroclick.ax-extractor.concurrent"
+        ) {
+            self.maxConcurrentOperations = max(1, maxConcurrentOperations)
+            self.workerQueue = DispatchQueue(
+                label: label,
+                qos: .userInitiated,
+                attributes: .concurrent
+            )
+        }
+
+        public var currentInFlightCount: Int {
+            inFlightCount.withLock { $0 }
+        }
+
+        private func tryAcquireSlot() -> Bool {
+            inFlightCount.withLock { count in
+                guard count < maxConcurrentOperations else { return false }
+                count += 1
+                return true
+            }
+        }
+
+        private func releaseSlot() {
+            inFlightCount.withLock { count in
+                count = max(0, count - 1)
+            }
+        }
+
+        public func runOutcomeWithTimeout<T: Sendable>(
+            timeoutSeconds: Double,
+            operation: @escaping @Sendable (AXExtractionBudget) -> T?
+        ) async -> AXRunOutcome<T> {
+            if Task.isCancelled {
+                return .cancelled
+            }
+            guard tryAcquireSlot() else {
+                return .saturated
+            }
+
+            let clampedTimeout = max(0.01, timeoutSeconds)
+            let budget = AXExtractionBudget(timeoutSeconds: clampedTimeout)
+            let state = OSAllocatedUnfairLock(initialState: WaitState<T>())
+
+            let resolve: @Sendable (AXRunOutcome<T>) -> Void = { outcome in
+                let action = state.withLock { s -> (CheckedContinuation<AXRunOutcome<T>, Never>?, Task<Void, Never>?) in
+                    guard !s.resolved else { return (nil, nil) }
+                    s.resolved = true
+                    let taskToCancel = s.timeoutTask
+                    s.timeoutTask = nil
+                    if let cont = s.continuation {
+                        s.continuation = nil
+                        return (cont, taskToCancel)
+                    } else {
+                        s.pendingOutcome = outcome
+                        return (nil, taskToCancel)
+                    }
+                }
+                action.1?.cancel()
+                action.0?.resume(returning: outcome)
+            }
+
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let immediateOutcome = state.withLock { s -> AXRunOutcome<T>? in
+                        if s.resolved {
+                            return s.pendingOutcome
+                        }
+                        s.continuation = continuation
+                        return nil
+                    }
+                    if let immediateOutcome {
+                        self.releaseSlot()
+                        continuation.resume(returning: immediateOutcome)
+                        return
+                    }
+
+                    let timeoutTask = Task {
+                        try? await Task.sleep(for: .seconds(clampedTimeout), clock: .continuous)
+                        if !Task.isCancelled {
+                            budget.markTimedOut()
+                            resolve(.timedOut)
+                        }
+                    }
+
+                    let alreadyResolved = state.withLock { s -> Bool in
+                        if s.resolved {
+                            return true
+                        }
+                        s.timeoutTask = timeoutTask
+                        return false
+                    }
+                    if alreadyResolved {
+                        timeoutTask.cancel()
+                        self.releaseSlot()
+                        return
+                    }
+
+                    let pool = self
+                    workerQueue.async {
+                        defer {
+                            pool.releaseSlot()
+                        }
+                        switch budget.stopReason {
+                        case .timedOut:
+                            resolve(.timedOut)
+                            return
+                        case .cancelled:
+                            resolve(.cancelled)
+                            return
+                        case .none:
+                            break
+                        }
+
+                        let result = autoreleasepool {
+                            operation(budget)
+                        }
+
+                        switch budget.stopReason {
+                        case .timedOut:
+                            resolve(.timedOut)
+                        case .cancelled:
+                            resolve(.cancelled)
+                        case .none:
+                            resolve(.completed(result))
+                        }
+                    }
+                }
+            } onCancel: {
+                budget.markCancelled()
+                resolve(.cancelled)
+            }
+        }
+
+        public func runWithTimeout<T: Sendable>(
+            timeoutSeconds: Double,
+            operation: @escaping @Sendable () -> T?
+        ) async -> T? {
+            switch await runOutcomeWithTimeout(timeoutSeconds: timeoutSeconds, operation: { _ in operation() }) {
+            case let .completed(value):
+                return value
+            case .timedOut, .saturated, .cancelled:
+                return nil
+            }
+        }
+    }
+
+    private static let sharedPool = Pool(maxConcurrentOperations: defaultMaxConcurrentOperations)
+
+    public static func runOutcomeWithTimeout<T: Sendable>(
+        timeoutSeconds: Double,
+        operation: @escaping @Sendable (AXExtractionBudget) -> T?
+    ) async -> AXRunOutcome<T> {
+        await sharedPool.runOutcomeWithTimeout(timeoutSeconds: timeoutSeconds, operation: operation)
+    }
 
     public static func runWithTimeout<T: Sendable>(
         timeoutSeconds: Double,
         operation: @escaping @Sendable () -> T?
     ) async -> T? {
-        let clampedTimeout = max(0.01, timeoutSeconds)
-        return await withCheckedContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-            let finish: @Sendable (T?) -> Void = { value in
-                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
-                    if alreadyResumed { return false }
-                    alreadyResumed = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume(returning: value)
-                }
-            }
-
-            let timeoutNs = UInt64(clampedTimeout * 1_000_000_000)
-            let timeoutTask = Task {
-                try? await Task.sleep(nanoseconds: timeoutNs)
-                if !Task.isCancelled {
-                    finish(nil)
-                }
-            }
-
-            serialQueue.async {
-                let result = autoreleasepool { operation() }
-                timeoutTask.cancel()
-                finish(result)
-            }
-        }
+        await sharedPool.runWithTimeout(timeoutSeconds: timeoutSeconds, operation: operation)
     }
 }
 
@@ -258,7 +475,7 @@ public enum SensitiveContentFilter: Sendable {
 }
 
 /// Safe Accessibility perception engine: extracts foreground window controls under strict
-/// `0.15s` IPC messaging timeouts on an isolated serial queue without forcing `AXEnhancedUserInterface`.
+/// `0.15s` IPC messaging timeouts on a bounded concurrent runner without forcing `AXEnhancedUserInterface`.
 public enum AXTreeExtractor: Sendable {
     public static let defaultMaxDepth = 12
     public static let defaultMaxNodes = 120
@@ -368,9 +585,24 @@ public enum AXTreeExtractor: Sendable {
         let bundleIdentifier: String?
     }
 
-    private enum RawCaptureOutcome: Sendable {
+    enum RawCaptureOutcome: Sendable, Equatable {
         case captured(AXFocusedWindowRaw)
         case unavailable(String)
+    }
+
+    static func mapRunOutcome(_ outcome: AXRunOutcome<AXFocusedWindowRaw>) -> RawCaptureOutcome {
+        switch outcome {
+        case let .completed(raw?):
+            return .captured(raw)
+        case .completed(nil):
+            return .unavailable("ax_lookup_timed_out_or_failed")
+        case .timedOut:
+            return .unavailable("ax_lookup_timed_out")
+        case .saturated:
+            return .unavailable("ax_runner_saturated")
+        case .cancelled:
+            return .unavailable("ax_lookup_cancelled")
+        }
     }
 
     private static func captureFocusedWindowRawOutcomeAsync(
@@ -398,25 +630,23 @@ public enum AXTreeExtractor: Sendable {
         }
 
         let effectiveTimeout = max(0.02, timeoutSeconds)
-        let raw = await AXExtractorRunner.runWithTimeout(timeoutSeconds: Double(effectiveTimeout)) {
+        let outcome = await AXExtractorRunner.runOutcomeWithTimeout(timeoutSeconds: Double(effectiveTimeout)) { budget in
             captureRawSync(
                 pid: appInfo.pid,
                 appName: appInfo.appName,
                 bundleIdentifier: appInfo.bundleIdentifier,
                 maxDepth: maxDepth,
                 timeoutSeconds: effectiveTimeout,
+                budget: budget,
                 rejectPartialTimeout: rejectPartialTimeout
             )
         }
-        guard let raw else {
-            return .unavailable("ax_lookup_timed_out_or_failed")
-        }
-        return .captured(raw)
+        return mapRunOutcome(outcome)
     }
 
-    /// Safely captures the foreground focused window's raw AX hierarchy on an isolated serial queue
-    /// with a strict `0.15s` `AXUIElementSetMessagingTimeout` + deadline budget. Never sets `AXEnhancedUserInterface`.
-    /// Returns `nil` immediately if the app stalls or exceeds the timeout budget.
+    /// Safely captures the foreground focused window's raw AX hierarchy on a bounded concurrent runner
+    /// with a strict `0.15s` `AXUIElementSetMessagingTimeout` + monotonic deadline budget. Never sets `AXEnhancedUserInterface`.
+    /// Returns `nil` immediately if the app stalls, exceeds the timeout budget, or the runner is saturated.
     public static func captureFocusedWindowRawAsync(
         maxDepth: Int = defaultMaxDepth,
         timeoutSeconds: Float = defaultMessagingTimeoutSeconds
@@ -447,12 +677,14 @@ public enum AXTreeExtractor: Sendable {
             return nil
         }
 
+        let effectiveTimeout = max(0.02, timeoutSeconds)
         return captureRawSync(
             pid: frontApp.processIdentifier,
             appName: frontApp.localizedName ?? frontApp.bundleIdentifier ?? "Unknown",
             bundleIdentifier: frontApp.bundleIdentifier,
             maxDepth: maxDepth,
-            timeoutSeconds: max(0.02, timeoutSeconds)
+            timeoutSeconds: effectiveTimeout,
+            budget: AXExtractionBudget(timeoutSeconds: Double(effectiveTimeout))
         )
     }
 
@@ -462,31 +694,39 @@ public enum AXTreeExtractor: Sendable {
         bundleIdentifier: String?,
         maxDepth: Int,
         timeoutSeconds: Float,
+        budget: AXExtractionBudget,
         rejectPartialTimeout: Bool = false
     ) -> AXFocusedWindowRaw? {
         autoreleasepool {
-            let deadline = CFAbsoluteTimeGetCurrent() + Double(timeoutSeconds)
             let appElement = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appElement, timeoutSeconds)
-
-            guard CFAbsoluteTimeGetCurrent() < deadline,
-                  let windowElement = resolveFocusedWindow(for: appElement)
+            guard applyMessagingTimeout(to: appElement, budget: budget, maxTimeout: timeoutSeconds),
+                  let windowElement = resolveFocusedWindow(for: appElement, budget: budget, maxTimeout: timeoutSeconds)
             else {
                 return nil
             }
-            AXUIElementSetMessagingTimeout(windowElement, timeoutSeconds)
+            guard applyMessagingTimeout(to: windowElement, budget: budget, maxTimeout: timeoutSeconds) else {
+                return nil
+            }
 
-            let windowTitle = copyStringAttribute(windowElement, kAXTitleAttribute)
-            var visitedCount = 0
             var timedOut = false
+            let windowTitle = copyStringAttribute(windowElement, kAXTitleAttribute, budget: budget, timedOut: &timedOut)
+            guard !timedOut, !budget.isStopped else {
+                return nil
+            }
+
+            var visitedCount = 0
             let rawRoot = readRawNode(
                 from: windowElement,
                 depth: 0,
                 maxDepth: max(0, maxDepth),
                 visitedCount: &visitedCount,
-                deadline: deadline,
+                budget: budget,
+                maxTimeout: timeoutSeconds,
                 timedOut: &timedOut
             )
+            if budget.isStopped {
+                timedOut = true
+            }
             if timedOut && (rejectPartialTimeout || (rawRoot.children.isEmpty && rawRoot.frame.isEmpty)) {
                 return nil
             }
@@ -656,14 +896,125 @@ public enum AXTreeExtractor: Sendable {
 
     // MARK: - Live AXUIElement Bridges
 
-    private static func resolveFocusedWindow(for appElement: AXUIElement) -> AXUIElement? {
-        if let focused = copyElementAttribute(appElement, kAXFocusedWindowAttribute) {
+    struct AXNodeAttributes: Sendable {
+        let role: String
+        let subrole: String?
+        let title: String?
+        let value: String?
+        let axDescription: String?
+        let frame: CGRect
+        let isHidden: Bool
+        let isEnabled: Bool
+        let actions: [String]
+    }
+
+    static func traverseRawNode<Element>(
+        from element: Element,
+        depth: Int,
+        maxDepth: Int,
+        maxVisits: Int = maxRawVisits,
+        visitedCount: inout Int,
+        budget: AXExtractionBudget,
+        maxTimeout: Float,
+        timedOut: inout Bool,
+        configureTimeout: (Element, Float) -> Void,
+        readAttributes: (Element, AXExtractionBudget, inout Bool) -> AXNodeAttributes,
+        readChildren: (Element, AXExtractionBudget, inout Bool) -> [Element]?
+    ) -> AXRawNode {
+        let remaining = budget.remainingTimeoutSeconds(cappedAt: maxTimeout)
+        guard remaining > 0, !budget.isStopped else {
+            timedOut = true
+            return AXRawNode(role: "AXUnknown", frame: .zero)
+        }
+
+        configureTimeout(element, remaining)
+        visitedCount += 1
+
+        let attrs = readAttributes(element, budget, &timedOut)
+        var children: [AXRawNode] = []
+
+        if timedOut || budget.isStopped {
+            timedOut = true
+        } else if !attrs.isHidden, depth < maxDepth, visitedCount < maxVisits,
+                  let axChildren = readChildren(element, budget, &timedOut)
+        {
+            if timedOut || budget.isStopped {
+                timedOut = true
+            } else {
+                children.reserveCapacity(min(axChildren.count, 32))
+                for child in axChildren {
+                    if visitedCount >= maxVisits {
+                        break
+                    }
+                    children.append(
+                        traverseRawNode(
+                            from: child,
+                            depth: depth + 1,
+                            maxDepth: maxDepth,
+                            maxVisits: maxVisits,
+                            visitedCount: &visitedCount,
+                            budget: budget,
+                            maxTimeout: maxTimeout,
+                            timedOut: &timedOut,
+                            configureTimeout: configureTimeout,
+                            readAttributes: readAttributes,
+                            readChildren: readChildren
+                        )
+                    )
+                    if timedOut || budget.isStopped {
+                        timedOut = true
+                        break
+                    }
+                }
+            }
+        } else if budget.isStopped {
+            timedOut = true
+        }
+
+        return AXRawNode(
+            role: attrs.role,
+            subrole: attrs.subrole,
+            title: attrs.title,
+            value: attrs.value,
+            axDescription: attrs.axDescription,
+            frame: attrs.frame,
+            isHidden: attrs.isHidden,
+            isEnabled: attrs.isEnabled,
+            actions: attrs.actions,
+            children: children
+        )
+    }
+
+    private static func applyMessagingTimeout(
+        to element: AXUIElement,
+        budget: AXExtractionBudget,
+        maxTimeout: Float
+    ) -> Bool {
+        let remaining = budget.remainingTimeoutSeconds(cappedAt: maxTimeout)
+        guard remaining > 0, !budget.isStopped else { return false }
+        AXUIElementSetMessagingTimeout(element, remaining)
+        return true
+    }
+
+    private static func resolveFocusedWindow(
+        for appElement: AXUIElement,
+        budget: AXExtractionBudget,
+        maxTimeout: Float
+    ) -> AXUIElement? {
+        var timedOut = false
+        if let focused = copyElementAttribute(appElement, kAXFocusedWindowAttribute, budget: budget, timedOut: &timedOut) {
             return focused
         }
-        if let main = copyElementAttribute(appElement, kAXMainWindowAttribute) {
+        guard !timedOut, !budget.isStopped,
+              applyMessagingTimeout(to: appElement, budget: budget, maxTimeout: maxTimeout)
+        else { return nil }
+        if let main = copyElementAttribute(appElement, kAXMainWindowAttribute, budget: budget, timedOut: &timedOut) {
             return main
         }
-        if let windows = copyElementArrayAttribute(appElement, kAXWindowsAttribute),
+        guard !timedOut, !budget.isStopped,
+              applyMessagingTimeout(to: appElement, budget: budget, maxTimeout: maxTimeout)
+        else { return nil }
+        if let windows = copyElementArrayAttribute(appElement, kAXWindowsAttribute, budget: budget, timedOut: &timedOut),
            let first = windows.first
         {
             return first
@@ -676,75 +1027,81 @@ public enum AXTreeExtractor: Sendable {
         depth: Int,
         maxDepth: Int,
         visitedCount: inout Int,
-        deadline: CFAbsoluteTime,
+        budget: AXExtractionBudget,
+        maxTimeout: Float,
         timedOut: inout Bool
     ) -> AXRawNode {
-        if CFAbsoluteTimeGetCurrent() >= deadline {
-            timedOut = true
-            return AXRawNode(role: "AXUnknown", frame: .zero)
-        }
-
-        visitedCount += 1
-        let role = copyStringAttribute(element, kAXRoleAttribute) ?? "AXUnknown"
-        let subrole = copyStringAttribute(element, kAXSubroleAttribute)
-        let title = copyStringAttribute(element, kAXTitleAttribute)
-        let axDesc = copyStringAttribute(element, kAXDescriptionAttribute)
-        let isSecureRole = (role == "AXSecureTextField" || subrole == "AXSecureTextField")
-        let value = isSecureRole ? nil : copyStringAttribute(element, kAXValueAttribute)
-        let isHidden = copyBoolAttribute(element, "AXHidden") ?? false
-        let isEnabled = copyBoolAttribute(element, kAXEnabledAttribute) ?? true
-        let frame = copyFrame(from: element)
-        let actions = copyActionNames(from: element)
-
-        var children: [AXRawNode] = []
-        if !isHidden, depth < maxDepth, visitedCount < maxRawVisits,
-           CFAbsoluteTimeGetCurrent() < deadline,
-           let axChildren = copyElementArrayAttribute(element, kAXChildrenAttribute)
-        {
-            children.reserveCapacity(min(axChildren.count, 32))
-            for child in axChildren {
-                if visitedCount >= maxRawVisits || CFAbsoluteTimeGetCurrent() >= deadline {
-                    if CFAbsoluteTimeGetCurrent() >= deadline {
-                        timedOut = true
-                    }
-                    break
-                }
-                children.append(
-                    readRawNode(
-                        from: child,
-                        depth: depth + 1,
-                        maxDepth: maxDepth,
-                        visitedCount: &visitedCount,
-                        deadline: deadline,
-                        timedOut: &timedOut
-                    )
+        traverseRawNode(
+            from: element,
+            depth: depth,
+            maxDepth: maxDepth,
+            visitedCount: &visitedCount,
+            budget: budget,
+            maxTimeout: maxTimeout,
+            timedOut: &timedOut,
+            configureTimeout: { axElement, timeout in
+                AXUIElementSetMessagingTimeout(axElement, timeout)
+            },
+            readAttributes: { axElement, budget, timedOut in
+                let role = copyStringAttribute(axElement, kAXRoleAttribute, budget: budget, timedOut: &timedOut) ?? "AXUnknown"
+                let subrole = copyStringAttribute(axElement, kAXSubroleAttribute, budget: budget, timedOut: &timedOut)
+                let title = copyStringAttribute(axElement, kAXTitleAttribute, budget: budget, timedOut: &timedOut)
+                let axDesc = copyStringAttribute(axElement, kAXDescriptionAttribute, budget: budget, timedOut: &timedOut)
+                let isSecureRole = (role == "AXSecureTextField" || subrole == "AXSecureTextField")
+                let value = isSecureRole ? nil : copyStringAttribute(axElement, kAXValueAttribute, budget: budget, timedOut: &timedOut)
+                let isHidden = copyBoolAttribute(axElement, "AXHidden", budget: budget, timedOut: &timedOut) ?? false
+                let isEnabled = copyBoolAttribute(axElement, kAXEnabledAttribute, budget: budget, timedOut: &timedOut) ?? true
+                let frame = copyFrame(from: axElement, budget: budget, timedOut: &timedOut)
+                let actions = copyActionNames(from: axElement, budget: budget, timedOut: &timedOut)
+                return AXNodeAttributes(
+                    role: role,
+                    subrole: subrole,
+                    title: title,
+                    value: value,
+                    axDescription: axDesc,
+                    frame: frame,
+                    isHidden: isHidden,
+                    isEnabled: isEnabled,
+                    actions: actions
                 )
+            },
+            readChildren: { axElement, budget, timedOut in
+                copyElementArrayAttribute(axElement, kAXChildrenAttribute, budget: budget, timedOut: &timedOut)
             }
-        }
-
-        return AXRawNode(
-            role: role,
-            subrole: subrole,
-            title: title,
-            value: value,
-            axDescription: axDesc,
-            frame: frame,
-            isHidden: isHidden,
-            isEnabled: isEnabled,
-            actions: actions,
-            children: children
         )
     }
 
-    private static func copyAttribute(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    static func isFatalIPCError(_ status: AXError) -> Bool {
+        status == .cannotComplete || status == .apiDisabled
+    }
+
+    private static func copyAttribute(
+        _ element: AXUIElement,
+        _ attribute: String,
+        budget: AXExtractionBudget,
+        timedOut: inout Bool
+    ) -> CFTypeRef? {
+        if timedOut || budget.isStopped {
+            timedOut = true
+            return nil
+        }
         var value: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        if isFatalIPCError(status) || budget.isStopped {
+            timedOut = true
+            return nil
+        }
         guard status == .success else { return nil }
         return value
     }
 
-    private static func copyStringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
-        guard let raw = copyAttribute(element, attribute) else { return nil }
+    private static func copyStringAttribute(
+        _ element: AXUIElement,
+        _ attribute: String,
+        budget: AXExtractionBudget,
+        timedOut: inout Bool
+    ) -> String? {
+        guard let raw = copyAttribute(element, attribute, budget: budget, timedOut: &timedOut) else { return nil }
         if let number = raw as? NSNumber { return number.stringValue }
         if let str = raw as? String {
             return str
@@ -755,13 +1112,23 @@ public enum AXTreeExtractor: Sendable {
         return nil
     }
 
-    private static func copyBoolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool? {
-        guard let raw = copyAttribute(element, attribute) else { return nil }
+    private static func copyBoolAttribute(
+        _ element: AXUIElement,
+        _ attribute: String,
+        budget: AXExtractionBudget,
+        timedOut: inout Bool
+    ) -> Bool? {
+        guard let raw = copyAttribute(element, attribute, budget: budget, timedOut: &timedOut) else { return nil }
         return raw as? Bool
     }
 
-    private static func copyElementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        guard let raw = copyAttribute(element, attribute),
+    private static func copyElementAttribute(
+        _ element: AXUIElement,
+        _ attribute: String,
+        budget: AXExtractionBudget,
+        timedOut: inout Bool
+    ) -> AXUIElement? {
+        guard let raw = copyAttribute(element, attribute, budget: budget, timedOut: &timedOut),
               CFGetTypeID(raw) == AXUIElementGetTypeID()
         else {
             return nil
@@ -769,8 +1136,13 @@ public enum AXTreeExtractor: Sendable {
         return unsafeDowncast(raw as AnyObject, to: AXUIElement.self)
     }
 
-    private static func copyElementArrayAttribute(_ element: AXUIElement, _ attribute: String) -> [AXUIElement]? {
-        guard let raw = copyAttribute(element, attribute),
+    private static func copyElementArrayAttribute(
+        _ element: AXUIElement,
+        _ attribute: String,
+        budget: AXExtractionBudget,
+        timedOut: inout Bool
+    ) -> [AXUIElement]? {
+        guard let raw = copyAttribute(element, attribute, budget: budget, timedOut: &timedOut),
               let array = raw as? [AnyObject]
         else {
             return nil
@@ -783,18 +1155,22 @@ public enum AXTreeExtractor: Sendable {
         return result
     }
 
-    private static func copyFrame(from element: AXUIElement) -> CGRect {
+    private static func copyFrame(
+        from element: AXUIElement,
+        budget: AXExtractionBudget,
+        timedOut: inout Bool
+    ) -> CGRect {
         var position = CGPoint.zero
         var size = CGSize.zero
 
-        if let posRaw = copyAttribute(element, kAXPositionAttribute),
+        if let posRaw = copyAttribute(element, kAXPositionAttribute, budget: budget, timedOut: &timedOut),
            CFGetTypeID(posRaw) == AXValueGetTypeID()
         {
             let axVal = unsafeDowncast(posRaw as AnyObject, to: AXValue.self)
             AXValueGetValue(axVal, .cgPoint, &position)
         }
 
-        if let sizeRaw = copyAttribute(element, kAXSizeAttribute),
+        if let sizeRaw = copyAttribute(element, kAXSizeAttribute, budget: budget, timedOut: &timedOut),
            CFGetTypeID(sizeRaw) == AXValueGetTypeID()
         {
             let axVal = unsafeDowncast(sizeRaw as AnyObject, to: AXValue.self)
@@ -804,9 +1180,21 @@ public enum AXTreeExtractor: Sendable {
         return CGRect(origin: position, size: size)
     }
 
-    private static func copyActionNames(from element: AXUIElement) -> [String] {
+    private static func copyActionNames(
+        from element: AXUIElement,
+        budget: AXExtractionBudget,
+        timedOut: inout Bool
+    ) -> [String] {
+        if timedOut || budget.isStopped {
+            timedOut = true
+            return []
+        }
         var namesRef: CFArray?
         let status = AXUIElementCopyActionNames(element, &namesRef)
+        if isFatalIPCError(status) || budget.isStopped {
+            timedOut = true
+            return []
+        }
         guard status == .success, let names = namesRef as? [String] else {
             return []
         }
